@@ -134,6 +134,8 @@ class ConnectionState(StrEnum):
     SEARCHING = "searching"
     PAIRING = "pairing"
     CONNECTED = "connected"
+    DISCONNECTING = "disconnecting"
+    OFF = "off"
     ERROR = "error"
 
     @property
@@ -145,6 +147,8 @@ class ConnectionState(StrEnum):
             ConnectionState.SEARCHING: "Buscando mando en pairing...",
             ConnectionState.PAIRING: "Emparejando...",
             ConnectionState.CONNECTED: "Conectado",
+            ConnectionState.DISCONNECTING: "Desconectando...",
+            ConnectionState.OFF: "Apagado / Desconectado",
             ConnectionState.ERROR: "Error",
         }[self]
 
@@ -155,6 +159,7 @@ class ConnectionState(StrEnum):
             ConnectionState.WAITING,
             ConnectionState.SEARCHING,
             ConnectionState.PAIRING,
+            ConnectionState.DISCONNECTING,
         }
 
 
@@ -358,3 +363,13 @@ class ReconnectOutcome:
     method: str = ""
     removed_nodes: int = 0
     clean_only: bool = False
+
+
+@dataclass(slots=True)
+class DisconnectOutcome:
+    """Final result of a power-off (ACL disconnect) operation."""
+
+    success: bool
+    state: ConnectionState
+    message: str
+    detail: str = ""

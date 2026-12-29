@@ -13,6 +13,7 @@ from src.core.bluetooth_manager import BluetoothManager
 from src.core.models import (
     ConnectionStatus,
     ControllerProfile,
+    DisconnectOutcome,
     DiscoveredDevice,
     ReconnectOutcome,
 )
@@ -125,6 +126,23 @@ class ReconnectWorker(AsyncWorker):
             on_progress=self._on_progress,
             clean_only=self._clean_only,
         )
+
+    def _on_progress(self, status: ConnectionStatus) -> None:
+        self.progress.emit(status)
+
+
+class DisconnectWorker(AsyncWorker):
+    """Runs the Win32 ACL disconnect in a worker thread and streams progress."""
+
+    progress = pyqtSignal(object)
+
+    def __init__(self, manager: BluetoothManager, profile: ControllerProfile) -> None:
+        self._manager = manager
+        self._profile = profile
+        super().__init__(self._run_operation)
+
+    async def _run_operation(self) -> DisconnectOutcome:
+        return await self._manager.power_off(self._profile, on_progress=self._on_progress)
 
     def _on_progress(self, status: ConnectionStatus) -> None:
         self.progress.emit(status)

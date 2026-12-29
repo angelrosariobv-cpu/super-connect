@@ -8,7 +8,9 @@ slow inquiry or a Windows pairing prompt never blocks the interface.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ from src.core.models import (
     ConnectionStatus,
     ControllerProfile,
     DeviceType,
+    DisconnectOutcome,
     DiscoveredDevice,
     ReconnectOutcome,
     clean_device_name,
@@ -162,6 +165,20 @@ _BRAND_KEYS: dict[str, tuple[str, ...]] = {
     "nintendo": ("nintendo", "switch", "joycon"),
     "playstation": ("playstation", "dualsense", "dualshock", "sony", "ps4", "ps5"),
 }
+
+# Win32 ACL disconnect (keeps the pairing/link key, just drops the active link).
+IOCTL_BTH_DISCONNECT_DEVICE = 0x41000C
+_ERROR_SUCCESS = 0
+_ERROR_INVALID_HANDLE = 6
+_ERROR_ACCESS_DENIED = 5
+_ERROR_DEVICE_NOT_CONNECTED = 1167
+_ERROR_NOT_FOUND = 1168
+
+
+class BLUETOOTH_FIND_RADIO_PARAMS(ctypes.Structure):
+    """Win32 ``BLUETOOTH_FIND_RADIO_PARAMS`` (single ``dwSize`` field)."""
+
+    _fields_ = [("dwSize", ctypes.c_ulong)]
 
 _PAIR_FAILURE_MESSAGES: dict[str, str] = {
     "AUTHENTICATION_TIMEOUT": (
@@ -692,6 +709,187 @@ def _create_aep_watcher(aqs_filter: str, properties: Sequence[str], kind: Any) -
     return DeviceInformation.create_watcher(aqs_filter, list(properties), kind)
 
 
+def _win32_last_error() -> int:
+    return int(ctypes.get_last_error())
+
+
+def _format_win32_error(error_code: int) -> str:
+    if not error_code:
+        return ""
+    try:
+        return ctypes.FormatError(error_code).strip()
+    except Exception:
+        return ""
+
+
+def _as_find_handle(find_handle: Any) -> Any:
+    if isinstance(find_handle, int):
+        return ctypes.c_void_p(find_handle)
+    return find_handle
+
+
+def _load_bluetooth_disconnect_api() -> tuple[Any, Any]:
+    """Load and type the Win32 radio/IOCTL entry points used for power-off."""
+
+    if os.name != "nt":
+        raise OSError("La API Win32 de Bluetooth solo existe en Windows.")
+    bthprops = ctypes.WinDLL("bthprops.cpl", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    find_first = bthprops.BluetoothFindFirstRadio
+    find_first.argtypes = [
+        ctypes.POINTER(BLUETOOTH_FIND_RADIO_PARAMS),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    find_first.restype = ctypes.c_void_p
+    find_next = bthprops.BluetoothFindNextRadio
+    find_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    find_next.restype = ctypes.c_int
+    find_close = bthprops.BluetoothFindRadioClose
+    find_close.argtypes = [ctypes.c_void_p]
+    find_close.restype = ctypes.c_int
+
+    device_io_control = kernel32.DeviceIoControl
+    device_io_control.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.c_void_p,
+    ]
+    device_io_control.restype = ctypes.c_int
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+    return bthprops, kernel32
+
+
+def disconnect_controller(mac_address: str) -> tuple[bool, str]:
+    """Cut the active Bluetooth ACL link without deleting the pairing.
+
+    Opens every local radio with ``BluetoothFindFirstRadio`` and sends
+    ``IOCTL_BTH_DISCONNECT_DEVICE`` (``0x41000C``) through
+    ``kernel32.DeviceIoControl`` with the controller's ``BLUETOOTH_ADDRESS``
+    (``c_ulonglong``) as the 8-byte input buffer. PS4, PS5 and Switch Pro pads
+    suspend/power off by themselves when the ACL link drops, without Steam
+    seeing a PS-button press and without losing their pairing.
+
+    Returns ``(success, human_message)``. An already disconnected controller
+    (``ERROR_DEVICE_NOT_CONNECTED``/``ERROR_NOT_FOUND``) is treated as a
+    successful no-op so the UI can show the "Apagado / Desconectado" state.
+    """
+
+    try:
+        normalized = normalize_mac(mac_address)
+    except ValueError as exc:
+        return False, str(exc)
+    if os.name != "nt":
+        return False, "La desconexión Bluetooth solo está disponible en Windows."
+
+    address = pnp_cleaner.BLUETOOTH_ADDRESS()
+    address.ullLong = int(normalized.replace(":", ""), 16)
+    try:
+        bthprops, kernel32 = _load_bluetooth_disconnect_api()
+    except Exception as exc:
+        return False, f"No se pudo cargar la API Bluetooth de Windows: {exc}"
+
+    params = BLUETOOTH_FIND_RADIO_PARAMS()
+    params.dwSize = ctypes.sizeof(params)
+    radio = ctypes.c_void_p()
+    try:
+        find_handle = bthprops.BluetoothFindFirstRadio(
+            ctypes.byref(params), ctypes.byref(radio)
+        )
+    except Exception as exc:
+        return False, f"No se pudo abrir el adaptador Bluetooth: {exc}"
+    if not find_handle:
+        error_code = _win32_last_error()
+        detail = (
+            f" (código Win32 {error_code}: {_format_win32_error(error_code)})"
+            if error_code
+            else ""
+        )
+        return False, f"No se encontró ningún adaptador Bluetooth activo{detail}."
+
+    last_error = _ERROR_SUCCESS
+    disconnected = False
+    try:
+        while True:
+            returned = ctypes.c_ulong(0)
+            try:
+                ctypes.set_last_error(0)
+            except Exception:
+                pass
+            ok = bool(
+                kernel32.DeviceIoControl(
+                    radio,
+                    IOCTL_BTH_DISCONNECT_DEVICE,
+                    ctypes.byref(address),
+                    ctypes.sizeof(address),
+                    None,
+                    0,
+                    ctypes.byref(returned),
+                    None,
+                )
+            )
+            if ok:
+                disconnected = True
+                break
+            last_error = _win32_last_error()
+            try:
+                kernel32.CloseHandle(radio)
+            except Exception:
+                pass
+            radio = ctypes.c_void_p()
+            try:
+                has_next = bool(
+                    bthprops.BluetoothFindNextRadio(
+                        _as_find_handle(find_handle), ctypes.byref(radio)
+                    )
+                )
+            except Exception:
+                has_next = False
+            if not has_next:
+                break
+    except Exception as exc:
+        return False, f"No se pudo enviar IOCTL_BTH_DISCONNECT_DEVICE al adaptador Bluetooth: {exc}"
+    finally:
+        if radio.value:
+            try:
+                kernel32.CloseHandle(radio)
+            except Exception:
+                pass
+        try:
+            bthprops.BluetoothFindRadioClose(_as_find_handle(find_handle))
+        except Exception:
+            pass
+
+    if disconnected:
+        logger.info("ACL desconectada para %s mediante IOCTL_BTH_DISCONNECT_DEVICE.", normalized)
+        return True, (
+            "Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente."
+        )
+    if last_error in {_ERROR_DEVICE_NOT_CONNECTED, _ERROR_NOT_FOUND}:
+        logger.info("El mando %s ya estaba desconectado (código Win32 %d).", normalized, last_error)
+        return True, "El mando ya estaba desconectado o fuera de alcance."
+    if last_error == _ERROR_INVALID_HANDLE:
+        return False, (
+            "Windows devolvió un handle de Bluetooth no válido. Reinicia Bluetooth o el "
+            "adaptador y vuelve a intentarlo."
+        )
+    if last_error == _ERROR_ACCESS_DENIED:
+        return False, (
+            "Windows denegó el acceso al adaptador Bluetooth. Ejecuta Super Connect como administrador."
+        )
+    human = _format_win32_error(last_error)
+    detail = f"código Win32 {last_error}" + (f": {human}" if human else "")
+    logger.warning("IOCTL_BTH_DISCONNECT_DEVICE falló para %s (%s).", normalized, detail)
+    return False, f"No se pudo desconectar el mando ({detail})."
+
+
 def _candidate_from_watcher_info(
     profile: ControllerProfile,
     info: Any,
@@ -1011,6 +1209,41 @@ class BluetoothManager:
             if clean_only:
                 return await self._run_clean_only(profile, on_progress)
             return await self._run_reconnect(profile, on_progress)
+
+    async def power_off(
+        self,
+        profile: ControllerProfile,
+        on_progress: ProgressCallback | None = None,
+    ) -> DisconnectOutcome:
+        """Disconnect the controller's active ACL link without unpairing it."""
+
+        alias = profile.alias
+        _notify(
+            on_progress,
+            ConnectionState.DISCONNECTING,
+            "Desconectando...",
+            f"Cortando el enlace Bluetooth de «{alias}» (el emparejamiento se conserva)…",
+        )
+        try:
+            with self._op_lock:
+                ok, message = await asyncio.to_thread(disconnect_controller, profile.mac)
+        except Exception as exc:
+            message = f"No se pudo desconectar «{alias}»."
+            detail = f"{type(exc).__name__}: {exc}"
+            _notify(on_progress, ConnectionState.ERROR, message, detail)
+            return DisconnectOutcome(False, ConnectionState.ERROR, message, detail)
+        if ok:
+            logger.info("Mando %s apagado/desconectado: %s", alias, message)
+            detail = f"{message} Emparejamiento conservado."
+            _notify(on_progress, ConnectionState.OFF, "Apagado / Desconectado", detail)
+            return DisconnectOutcome(True, ConnectionState.OFF, message, detail=detail)
+        _notify(
+            on_progress,
+            ConnectionState.ERROR,
+            message,
+            f"IOCTL_BTH_DISCONNECT_DEVICE ({profile.mac}): {message}",
+        )
+        return DisconnectOutcome(False, ConnectionState.ERROR, message, detail=message)
 
     async def _run_clean_only(
         self,

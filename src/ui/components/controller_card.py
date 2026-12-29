@@ -37,6 +37,7 @@ class ControllerCard(QFrame):
     """Card for one registered controller, driven by :class:`ConnectionStatus`."""
 
     reconnect_requested = pyqtSignal(str)
+    power_off_requested = pyqtSignal(str)
     clean_requested = pyqtSignal(str)
     delete_requested = pyqtSignal(str)
     alias_changed = pyqtSignal(str, str)
@@ -52,6 +53,7 @@ class ControllerCard(QFrame):
         self._last_busy_state: ConnectionState | None = None
         self._hovered = False
         self._queued = False
+        self._queued_text = "En cola para reconectar…"
         self._external_lock = False
 
         self.setObjectName("controllerCard")
@@ -166,6 +168,20 @@ class ControllerCard(QFrame):
         self._reconnect_button.setGraphicsEffect(self._reconnect_shadow)
         actions.addWidget(self._reconnect_button, 1)
 
+        self._power_button = QPushButton("  Apagar", self)
+        self._power_button.setObjectName("powerButton")
+        self._power_button.setIcon(make_icon("power", "#A8B8CF", 15))
+        self._power_button.setIconSize(QSize(15, 15))
+        self._power_button.setFixedHeight(46)
+        self._power_button.setMinimumWidth(88)
+        self._power_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._power_button.setToolTip(
+            "Apagar / desconectar (⏻)\nCorta el enlace Bluetooth activo sin borrar el emparejamiento. "
+            "El mando entrará en suspensión o se apagará solo."
+        )
+        self._power_button.clicked.connect(self._emit_power_off)
+        actions.addWidget(self._power_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self._clean_button = QPushButton(self)
         self._clean_button.setObjectName("toolButton")
         self._clean_button.setIcon(make_icon("broom", "#A8B8CF", 19))
@@ -214,8 +230,10 @@ class ControllerCard(QFrame):
         self._refresh_identity()
         self.update()
 
-    def set_queued(self, queued: bool) -> None:
-        if self._queued == queued:
+    def set_queued(self, queued: bool, text: str | None = None) -> None:
+        if text is not None:
+            self._queued_text = text
+        if self._queued == queued and text is None:
             return
         self._queued = queued
         self._apply_status()
@@ -259,6 +277,7 @@ class ControllerCard(QFrame):
             ConnectionState.WAITING,
             ConnectionState.SEARCHING,
             ConnectionState.PAIRING,
+            ConnectionState.DISCONNECTING,
         }:
             detail = status.detail or status.message
             full_detail = detail
@@ -269,7 +288,7 @@ class ControllerCard(QFrame):
             tone = "success"
         else:
             if self._queued:
-                detail = "En cola para reconectar…"
+                detail = self._queued_text
                 full_detail = detail
                 tone = "busy"
             else:
@@ -287,6 +306,7 @@ class ControllerCard(QFrame):
         busy = state.is_busy
         can_act = not busy and not self._queued and not self._external_lock
         self._reconnect_button.setEnabled(can_act)
+        self._power_button.setEnabled(can_act)
         self._clean_button.setEnabled(can_act)
         self._delete_button.setEnabled(not busy and not self._queued and not self._external_lock)
         self._edit_button.setEnabled(can_act)
@@ -295,7 +315,7 @@ class ControllerCard(QFrame):
         if self._queued:
             text = "EN COLA"
             icon = make_icon("refresh", "#E6C9B8", 18)
-            tooltip = "En cola para reconectar. El lote lo iniciará automáticamente."
+            tooltip = f"{self._queued_text} El lote lo iniciará automáticamente."
         elif state is ConnectionState.CLEANING:
             text = "LIMPIANDO CACHÉ..."
             icon = make_icon("refresh", "#D6B8A9", 18)
@@ -312,22 +332,33 @@ class ControllerCard(QFrame):
             text = "EMPAREJANDO..."
             icon = make_icon("refresh", "#D6B8A9", 18)
             tooltip = "Solicitando el emparejamiento a Windows…"
+        elif state is ConnectionState.DISCONNECTING:
+            text = "DESCONECTANDO..."
+            icon = make_icon("power", "#D6B8A9", 18)
+            tooltip = "Cortando el enlace Bluetooth activo (sin borrar el emparejamiento)…"
         else:
             text = "RECONECTAR"
             icon = make_icon("bolt", "#FFFFFF", 18)
             tooltip = "Limpia los nodos PnP fantasma y vuelve a emparejar el mando con Windows."
             if self._external_lock and not busy:
-                tooltip = "Reconexión en lote en curso…"
+                tooltip = "Operación en lote en curso…"
         self._reconnect_button.setText(text)
         self._reconnect_button.setIcon(icon)
         self._reconnect_button.setToolTip(tooltip)
         self._reconnect_button.setProperty("busy", busy or self._queued)
         repolish(self._reconnect_button)
+        # The power button turns subtly red on hover through QSS; keep its icon
+        # readable while it is disabled during an operation.
+        self._power_button.setIcon(make_icon("power", "#A8B8CF" if can_act else "#52627A", 15))
 
     # ------------------------------------------------------------- events
     def _emit_reconnect(self) -> None:
         if self._reconnect_button.isEnabled():
             self.reconnect_requested.emit(self.profile.id)
+
+    def _emit_power_off(self) -> None:
+        if self._power_button.isEnabled():
+            self.power_off_requested.emit(self.profile.id)
 
     def _emit_clean(self) -> None:
         if self._clean_button.isEnabled():

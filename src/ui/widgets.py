@@ -288,7 +288,11 @@ class StepTrack(QWidget):
     def set_state(self, state: ConnectionState, previous_busy: ConnectionState | None) -> None:
         self._connected = False
         self._error = -1
-        if state is ConnectionState.READY:
+        if state in {
+            ConnectionState.READY,
+            ConnectionState.OFF,
+            ConnectionState.DISCONNECTING,
+        }:
             self._active, self._done = -1, 0
         elif state is ConnectionState.CLEANING:
             self._active, self._done = 0, 0
@@ -301,8 +305,17 @@ class StepTrack(QWidget):
         elif state is ConnectionState.CONNECTED:
             self._active, self._done, self._connected = 2, 2, True
         else:  # ERROR
-            self._error = 0 if previous_busy is ConnectionState.CLEANING else 1
-            self._done = 0 if self._error == 0 else 1
+            if previous_busy is ConnectionState.CLEANING:
+                self._error, self._done = 0, 0
+            elif previous_busy in {
+                ConnectionState.WAITING,
+                ConnectionState.SEARCHING,
+                ConnectionState.PAIRING,
+            }:
+                self._error, self._done = 1, 1
+            else:
+                # Disconnect failure: the three reconnect steps are not relevant.
+                self._error, self._done = -1, 0
             self._active = -1
         self.update()
 

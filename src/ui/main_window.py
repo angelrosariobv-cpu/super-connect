@@ -38,6 +38,7 @@ from src.core.models import (
     ConnectionState,
     ConnectionStatus,
     ControllerProfile,
+    DisconnectOutcome,
     ReconnectOutcome,
 )
 from src.core.storage import ControllerStore, StorageError
@@ -55,7 +56,7 @@ from src.ui.widgets import (
     apply_dark_titlebar,
     repolish,
 )
-from src.ui.workers import AsyncWorker, ReconnectWorker
+from src.ui.workers import AsyncWorker, DisconnectWorker, ReconnectWorker
 
 _LEVEL_COLORS = {
     "info": "#60A5FA",
@@ -101,6 +102,7 @@ class MainWindow(QMainWindow):
         self._active_workers: set[AsyncWorker] = set()
         self._active_ids: set[str] = set()
         self._batch_active = False
+        self._batch_kind = "reconnect"
         self._batch_queue: deque[str] = deque()
         self._batch_current: str | None = None
         self._batch_ok = 0
@@ -193,10 +195,21 @@ class MainWindow(QMainWindow):
         self._batch_button.setIcon(make_icon("bolt", "#F8FAFC", 16))
         self._batch_button.setIconSize(QSize(16, 16))
         self._batch_button.setFixedHeight(42)
-        self._batch_button.setMinimumWidth(178)
+        self._batch_button.setMinimumWidth(166)
         self._batch_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._batch_button.clicked.connect(self._start_reconnect_all)
         layout.addWidget(self._batch_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addSpacing(0)
+
+        self._power_all_button = QPushButton("  Apagar todos", wrapper)
+        self._power_all_button.setObjectName("secondaryButton")
+        self._power_all_button.setIcon(make_icon("power", "#F8FAFC", 16))
+        self._power_all_button.setIconSize(QSize(16, 16))
+        self._power_all_button.setFixedHeight(42)
+        self._power_all_button.setMinimumWidth(146)
+        self._power_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._power_all_button.clicked.connect(self._start_power_off_all)
+        layout.addWidget(self._power_all_button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addSpacing(2)
 
         self._register_button = QPushButton("  Registrar mando", wrapper)
@@ -204,7 +217,7 @@ class MainWindow(QMainWindow):
         self._register_button.setIcon(make_icon("plus", "#FFFFFF", 17))
         self._register_button.setIconSize(QSize(17, 17))
         self._register_button.setFixedHeight(42)
-        self._register_button.setMinimumWidth(170)
+        self._register_button.setMinimumWidth(164)
         self._register_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self._register_button.clicked.connect(self._open_register_dialog)
         add_shadow(self._register_button, blur=28, y_offset=7, color="#1F6BFF", alpha=92)
@@ -346,6 +359,7 @@ class MainWindow(QMainWindow):
 
     def _connect_card(self, card: ControllerCard) -> None:
         card.reconnect_requested.connect(self._on_reconnect_clicked)
+        card.power_off_requested.connect(self._on_power_off_clicked)
         card.clean_requested.connect(self._on_clean_clicked)
         card.delete_requested.connect(self._on_delete_clicked)
         card.alias_changed.connect(self._on_alias_changed)
@@ -395,19 +409,28 @@ class MainWindow(QMainWindow):
         has_profiles = bool(self._profiles)
         if not has_profiles:
             batch_tip = "Registra al menos un mando para usar la reconexión en lote."
+            power_tip = "Registra al menos un mando para usar el apagado en lote."
         elif self._batch_active:
-            batch_tip = "Reconexión en lote en curso: los mandos se procesan uno por uno."
+            action = "Reconexión" if self._batch_kind == "reconnect" else "Apagado"
+            batch_tip = f"{action} en lote en curso: los mandos se procesan uno por uno."
+            power_tip = batch_tip
         elif self._active_ids:
             batch_tip = "Espera a que termine la operación en curso."
+            power_tip = "Espera a que termine la operación en curso."
         else:
             batch_tip = (
                 "Encola todos los mandos registrados y reconéctalos uno por uno. "
                 "Ideal para sesiones locales con varios mandos."
             )
-        self._batch_button.setEnabled(
-            has_profiles and not self._batch_active and not self._active_ids
-        )
+            power_tip = (
+                "Apaga / desconecta todos los mandos en secuencia sin borrar su "
+                "emparejamiento. Ideal al terminar una sesión de juego."
+            )
+        can_batch = has_profiles and not self._batch_active and not self._active_ids
+        self._batch_button.setEnabled(can_batch)
         self._batch_button.setToolTip(batch_tip)
+        self._power_all_button.setEnabled(can_batch)
+        self._power_all_button.setToolTip(power_tip)
         self._register_button.setEnabled(not self._batch_active)
 
     # ============================================================ registration
@@ -522,10 +545,50 @@ class MainWindow(QMainWindow):
             return
         self._start_operation(controller_id, clean_only=False)
 
+    def _on_power_off_clicked(self, controller_id: str) -> None:
+        if self._batch_active or controller_id in self._active_ids:
+            return
+        self._start_power_off(controller_id)
+
     def _on_clean_clicked(self, controller_id: str) -> None:
         if self._batch_active or controller_id in self._active_ids:
             return
         self._start_operation(controller_id, clean_only=True)
+
+    def _start_power_off(self, controller_id: str) -> None:
+        if controller_id in self._active_ids:
+            return
+        profile = self._find_profile(controller_id)
+        card = self._cards.get(controller_id)
+        if profile is None or card is None:
+            return
+
+        self._apply_card_status(
+            controller_id,
+            ConnectionStatus(
+                ConnectionState.DISCONNECTING,
+                "Desconectando...",
+                f"Cortando el enlace Bluetooth de «{profile.alias}» "
+                "(el emparejamiento se conserva)…",
+            ),
+        )
+        worker = DisconnectWorker(self.manager, profile)
+        self._active_ids.add(controller_id)
+        self._active_workers.add(worker)
+        worker.progress.connect(
+            lambda status, cid=controller_id: self._on_operation_progress(cid, status)
+        )
+        worker.succeeded.connect(
+            lambda outcome, cid=controller_id: self._on_power_off_succeeded(cid, outcome)
+        )
+        worker.failed.connect(
+            lambda message, detail, cid=controller_id: self._on_operation_failed(
+                cid, message, detail
+            )
+        )
+        worker.finished.connect(lambda w=worker: self._on_worker_finished(w))
+        worker.start()
+        self._update_header_actions()
 
     def _start_operation(self, controller_id: str, *, clean_only: bool) -> None:
         if controller_id in self._active_ids:
@@ -580,7 +643,11 @@ class MainWindow(QMainWindow):
             ConnectionState.PAIRING,
         }:
             self._log(f"{alias}: {status.detail or status.message}", "info")
+        elif state is ConnectionState.DISCONNECTING:
+            self._log(f"{alias}: {status.detail or status.message}", "warning")
         elif state is ConnectionState.CONNECTED:
+            self._log(f"{alias}: {status.detail or status.message}", "success")
+        elif state is ConnectionState.OFF:
             self._log(f"{alias}: {status.detail or status.message}", "success")
         elif state is ConnectionState.ERROR:
             self._log(f"{alias}: {status.message}", "error")
@@ -626,6 +693,32 @@ class MainWindow(QMainWindow):
         if not self._complete_batch_item(controller_id, outcome.success):
             self._update_header_actions()
 
+    def _on_power_off_succeeded(
+        self,
+        controller_id: str,
+        outcome: DisconnectOutcome,
+    ) -> None:
+        self._active_ids.discard(controller_id)
+        expected = ConnectionState.OFF if outcome.success else ConnectionState.ERROR
+        current = self._statuses.get(controller_id)
+        if controller_id in self._cards and (current is None or current.state is not expected):
+            if expected is ConnectionState.OFF:
+                self._apply_card_status(
+                    controller_id,
+                    ConnectionStatus(
+                        ConnectionState.OFF,
+                        "Apagado / Desconectado",
+                        outcome.detail or outcome.message,
+                    ),
+                )
+            else:
+                self._apply_card_status(
+                    controller_id,
+                    ConnectionStatus(ConnectionState.ERROR, outcome.message, outcome.detail),
+                )
+        if not self._complete_batch_item(controller_id, outcome.success):
+            self._update_header_actions()
+
     def _on_operation_failed(self, controller_id: str, message: str, detail: str) -> None:
         self._active_ids.discard(controller_id)
         current = self._statuses.get(controller_id)
@@ -653,25 +746,42 @@ class MainWindow(QMainWindow):
 
     # ================================================================ batch
     def _start_reconnect_all(self) -> None:
+        self._start_batch("reconnect")
+
+    def _start_power_off_all(self) -> None:
+        self._start_batch("power_off")
+
+    def _start_batch(self, kind: str) -> None:
         if self._batch_active or self._active_ids or not self._profiles:
             return
         queue = deque(item.id for item in self._profiles if item.id in self._cards)
         if not queue:
             return
         self._batch_active = True
+        self._batch_kind = kind
         self._batch_queue = queue
         self._batch_current = None
         self._batch_ok = 0
         self._batch_fail = 0
+        queued_text = (
+            "En cola para reconectar…" if kind == "reconnect" else "En cola para apagar…"
+        )
         for card in self._cards.values():
             card.set_external_lock(True)
-            card.set_queued(True)
+            card.set_queued(True, queued_text)
         self._update_header_actions()
-        self._log(
-            f"Reconexión en lote iniciada para {len(queue)} mando"
-            f"{'s' if len(queue) != 1 else ''}. Se procesarán uno por uno.",
-            "info",
-        )
+        count = len(queue)
+        noun = f"mando{'s' if count != 1 else ''}"
+        if kind == "power_off":
+            self._log(
+                f"Apagado en lote iniciado para {count} {noun}. Se desconectarán uno por uno.",
+                "info",
+            )
+        else:
+            self._log(
+                f"Reconexión en lote iniciada para {count} {noun}. Se procesarán uno por uno.",
+                "info",
+            )
         QTimer.singleShot(160, self._advance_batch)
 
     def _advance_batch(self) -> None:
@@ -684,7 +794,10 @@ class MainWindow(QMainWindow):
                 continue
             self._batch_current = controller_id
             card.set_queued(False)
-            self._start_operation(controller_id, clean_only=False)
+            if self._batch_kind == "power_off":
+                self._start_power_off(controller_id)
+            else:
+                self._start_operation(controller_id, clean_only=False)
             return
         self._finish_batch()
 
@@ -714,6 +827,28 @@ class MainWindow(QMainWindow):
         self._update_header_actions()
         total = self._batch_ok + self._batch_fail
         if total == 0:
+            return
+        if self._batch_kind == "power_off":
+            plural_ok = "s" if self._batch_ok != 1 else ""
+            if self._batch_fail == 0:
+                message = (
+                    f"Apagado en lote completado: {self._batch_ok} de {total} "
+                    f"mando{'s' if total != 1 else ''} desconectado{plural_ok}."
+                )
+                level = "success"
+            elif self._batch_ok > 0:
+                message = (
+                    f"Apagado en lote finalizado: {self._batch_ok} desconectado{plural_ok}, "
+                    f"{self._batch_fail} con error."
+                )
+                level = "warning"
+            else:
+                message = (
+                    f"Apagado en lote finalizado sin desconexiones: {self._batch_fail} "
+                    f"mando{'s' if self._batch_fail != 1 else ''} con error."
+                )
+                level = "error"
+            self._log(message, level)
             return
         if self._batch_fail == 0:
             message = (

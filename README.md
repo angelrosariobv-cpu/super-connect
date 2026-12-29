@@ -87,12 +87,17 @@ Super Connect turns that repair ritual into a saved profile and a single click:
    (`Limpiar caché → Emparejar → Conectado`). No operation blocks the UI.
 4. **Reconnect all** — for local multiplayer sessions, **⚡ Reconectar todos** queues every saved controller and
    reconnects them one at a time, while the collapsible log records exactly what happened.
+5. **Power off cleanly** — **⏻ Apagar** on each card (and **⏻ Apagar todos** in the header) cuts the active Bluetooth
+   ACL link through Win32 `IOCTL_BTH_DISCONNECT_DEVICE`. PS4, PS5 and Switch Pro controllers suspend/power off by
+   themselves without triggering Steam/Big Picture and **without losing their pairing**.
 
 Other niceties:
 
 - A modern dark “gaming/Fluent” interface built with PyQt6 and custom-painted widgets (no stock Tkinter look).
 - Inline alias editing, clickable copy-safe MAC display, and a **Solo limpiar caché** action that unpairs natively and
   removes ghost nodes without starting a pairing.
+- Discrete **⏻ Apagar** button per controller (dark secondary style, subtle red hover) and **⏻ Apagar todos** in the
+  top bar for ending a local session; the card transitions `Desconectando...` → `Apagado / Desconectado`.
 - A clear header pill: green **ADMIN** when elevated, clickable amber **ELEVACIÓN REQUERIDA** when not.
 - Atomic JSON storage with corruption quarantine, so a broken config never bricks the app.
 - An explicit `classic` / `ble` / `auto` transport saved for every controller.
@@ -271,7 +276,7 @@ super-connect/
 │   │   ├── storage.py             # atomic ControllerStore + corrupt-file quarantine
 │   │   ├── device_profiles.py     # VID/PID parsing, classification rules, UI metadata
 │   │   ├── pnp_cleaner.py         # Win32 BluetoothRemoveDevice (bthprops.cpl) → unpair_async → PowerShell + pnputil
-│   │   ├── bluetooth_manager.py   # active Classic AEP watcher + Win32 inquiry fallback + BLE + Custom Pairing CONFIRM_ONLY
+│   │   ├── bluetooth_manager.py   # AEP Classic + Win32 inquiry + BLE + custom pairing + Win32 ACL disconnect (power-off)
 │   │   ├── elevation.py           # IsUserAnAdmin + ShellExecuteW("runas")
 │   │   └── paths.py               # dev / frozen / SUPER_CONNECT_HOME locations
 │   └── ui/
@@ -287,7 +292,7 @@ super-connect/
 │       └── styles/
 │           ├── dark_theme.qss     # complete dark gaming/Fluent theme
 │           └── chevron_down.png   # generated arrow for QComboBox
-├── tests/                         # 166 pytest tests (models, storage, classification, Win32/PnP, AEP live pairing)
+├── tests/                         # 178 pytest tests (models, storage, Win32/PnP, AEP live pairing, ACL power-off)
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── super_connect.spec             # PyInstaller: --onefile --noconsole --uac-admin + assets
@@ -423,10 +428,13 @@ prompt appears before the self-test runs.)
 2. Pick a device, edit its **Alias**, confirm **Categoría e icono** and **Protocolo de reconexión**, then
    **Guardar mando**. The profile is stored in `config/controllers.json`.
 3. Put the controller in pairing mode and press **⚡ RECONECTAR** on its card.
-4. Use the broom button to **only clean the cache**, the pencil to rename, and **✕** to remove the card from the list
+4. To finish playing without touching the PS/Home button (which Steam may intercept), press **⏻ Apagar** on the card.
+   The link is cut, the controller sleeps/powers off, and its pairing stays saved. **⏻ Apagar todos** does the same for
+   the whole list sequentially.
+5. Use the broom button to **only clean the cache**, the pencil to rename, and **✕** to remove the card from the list
    (this never touches Windows pairing data).
-5. **⚡ Reconectar todos** processes the whole list sequentially. Buttons on other cards are locked while the batch runs.
-6. Click **Registro** in the status bar to expand the timestamped activity log.
+6. **⚡ Reconectar todos** processes the whole list sequentially. Buttons on other cards are locked while the batch runs.
+7. Click **Registro** in the status bar to expand the timestamped activity log.
 
 ## Privacy & safety
 
@@ -475,10 +483,14 @@ The suite covers:
   removal in `finally` on success/failure/timeout/exception, missing `custom` rejection, and exact `status.name` logging
   (`PAIRED`, `ALREADY_PAIRED`, `FAILED`, `ACCESS_DENIED`, `REJECTED_BY_HANDLER`, `TIMEOUT`);
 - the full reconnect state machine (Classic success, Auto fallback to the other radio, both-fail, not-found with no
-  retry, clean-only) including clear found-by-name/MAC and paired-by-Classic/BLE messages.
+  retry, clean-only) including clear found-by-name/MAC and paired-by-Classic/BLE messages;
+- Win32 ACL power-off: `IOCTL_BTH_DISCONNECT_DEVICE` (`0x41000C`) with the 8-byte `ullLong` MAC buffer, radio
+  enumeration across multiple radios, handle/find-handle closing, `1167`/`1168` already-disconnected no-op, human
+  messages for invalid handle/access denied/unknown errors/no radio/loader failure, and off-thread manager execution
+  (`Desconectando...` → `Apagado / Desconectado`, pairing retained).
 
-The UI flows (single reconnect, clean-only, sequential batch, registration from paired devices, live scan merging and
-saving) were additionally exercised with a scripted offscreen Qt smoke run.
+The UI flows (single reconnect, clean-only, sequential reconnect batch, single/lote power-off, registration from paired
+devices, live scan merging and saving) were additionally exercised with a scripted offscreen Qt smoke run.
 
 ## Technical note: why Windows loses controller sync
 
@@ -521,6 +533,13 @@ Super Connect targets those layers in the correct order:
    `finally`). The exact `result.status.name` is logged so failures such as `FAILED` or `ACCESS_DENIED` are visible
    instead of silent.
 
+5. **Clean power-off without unpairing** — **⏻ Apagar** opens each local radio with `BluetoothFindFirstRadio` and calls
+   `kernel32.DeviceIoControl(radio, IOCTL_BTH_DISCONNECT_DEVICE=0x41000C, &BLUETOOTH_ADDRESS.ullLong, 8, …)`, then
+   closes the radio handles and the radio-find handle. Dropping the ACL link makes PS4, PS5 and Switch Pro pads enter
+   suspend/power-off on their own, avoids the PS-button path intercepted by Steam/Big Picture, and keeps the stored
+   pairing/link key intact so **⚡ RECONECTAR** can wake them later. Already-disconnected controllers (`1167`/`1168`) are
+   treated as a successful no-op (`Apagado / Desconectado`).
+
 Caveats, honestly stated:
 
 - Some adapters/drivers and newer Windows builds keep parts of the pairing state in the registry or in controller-side
@@ -545,6 +564,8 @@ Caveats, honestly stated:
 | The controller is visible in Windows Settings but reconnect says it was not found | Make sure it is in pairing mode (Windows Settings may show cached devices that are not currently pairable). The live search matches by MAC or by the saved original name/alias (`WindSeeker II`, `Gamepad`, …) for up to 14 s. |
 | `Custom pairing (CONFIRM_ONLY) status: FAILED / ACCESS_DENIED / AUTHENTICATION_TIMEOUT` | The exact `result.status.name` is written to the activity log and status bar. `ACCESS_DENIED` → run elevated; `AUTHENTICATION_TIMEOUT` / `FAILED` → put the controller back in pairing mode and retry. |
 | `BluetoothRemoveDevice (Win32) devolvió el código …` | `0` = removed, `1168` = already absent; any other Win32 error is logged and the app continues with `unpair_async` + `pnputil`. A code other than `0`/`1168` usually means access denied (run elevated) or a Bluetooth stack/driver error. |
+| **⏻ Apagar** shows `El mando ya estaba desconectado o fuera de alcance.` | The link was already down; the card is marked **Apagado / Desconectado** and the pairing is still saved. Press **⚡ RECONECTAR** when you want to wake the controller. |
+| **⏻ Apagar** shows invalid handle / access denied | Restart Bluetooth or the adapter and retry, or run Super Connect elevated if Windows denied access to the radio. |
 | Scan shows watches/headphones as **Genérico** | The scanner lists every named Bluetooth device in range; only save the ones you want. Use the category selector to label unusual controllers. |
 | Config error on startup | A backup `config/controllers.corrupt-<timestamp>.json` is created automatically; inspect it and re-register if needed. |
 | Unexpected error dialog | Technical details are in `%TEMP%\superconnect-error.log`. |
@@ -585,8 +606,12 @@ mayúsculas) o por `Pro Controller` para perfiles Switch/híbridos, evitando mar
 registra su nombre, la MAC real encontrada y si coincidió por MAC o nombre, y empareja con **Custom Pairing**
 (`CONFIRM_ONLY` + `args.accept()`) sobre `pairing.custom`, registrando el `result.status.name` exacto (`PAIRED`,
 `ALREADY_PAIRED`, `FAILED`, `ACCESS_DENIED`, …). Muestra estados claros (`Limpiando caché...` → `Buscando mando en
-pairing...` → `Emparejando...` → `Conectado`) sin bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por
-uno y el registro de actividad es colapsable.
+pairing...` → `Emparejando...` → `Conectado`) sin bloquear la interfaz. Al terminar de jugar, **⏻ Apagar** (en cada
+tarjeta) o **⏻ Apagar todos** (en la cabecera) corta el enlace ACL activo mediante Win32
+`IOCTL_BTH_DISCONNECT_DEVICE` (`0x41000C`) con `BluetoothFindFirstRadio` + `DeviceIoControl`: el mando PS4/PS5/Switch
+Pro entra en suspensión o se apaga solo sin pasar por el botón PS (evitando que Steam lo intercepte) y **sin perder el
+emparejamiento**. La tarjeta pasa por `Desconectando...` → `Apagado / Desconectado`. **⚡ Reconectar todos** y
+**⏻ Apagar todos** procesan los mandos uno por uno y el registro de actividad es colapsable.
 
 - **Stack:** Python 3.12, PyQt6 con QSS oscuro personalizado, `winsdk`, `bleak`, Pillow y PyInstaller.
 - **Privacidad:** `config/controllers.json` está excluido en `.gitignore`; `config/controllers.example.json` solo contiene
@@ -595,4 +620,4 @@ uno y el registro de actividad es colapsable.
   (`--onefile`, `--noconsole`, `--uac-admin`) y crea el acceso directo `Super Connect.lnk` en el Escritorio con
   `WorkingDirectory` en la raíz del proyecto, icono propio y permiso de administrador.
 - **Uso desde código:** `.\.venv\Scripts\python.exe -m src.main`.
-- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (166 pruebas).
+- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (178 pruebas).

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import threading
 from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -1345,6 +1347,329 @@ def test_live_search_raises_when_all_scanners_fail_to_start(monkeypatch: pytest.
     assert "Classic HID + BLE" in result.message
     assert "watcher roto" in result.detail
     assert "radio BLE ocupada" in result.detail
+
+
+# --------------------------------------------------------------------------
+# Win32 ACL disconnect (IOCTL_BTH_DISCONNECT_DEVICE / power-off)
+# --------------------------------------------------------------------------
+
+
+def _handle_value(handle: Any) -> Any:
+    return handle.value if isinstance(handle, ctypes.c_void_p) else handle
+
+
+def install_disconnect_api(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    radios: list[int] | None = None,
+    results: list[tuple[bool, int]] | None = None,
+    no_radio_error: int = 259,
+    find_handle: int = 9001,
+) -> dict[str, Any]:
+    radio_list = list([101] if radios is None else radios)
+    result_list = list([(True, 0)] if results is None else results)
+    state: dict[str, Any] = {
+        "radios": radio_list,
+        "results": result_list,
+        "params_size": None,
+        "dio_calls": [],
+        "closed": [],
+        "find_next_calls": [],
+        "find_closed": [],
+        "failure_errors": [],
+        "error_index": 0,
+        "current_index": 0,
+        "no_radio_error": no_radio_error,
+    }
+
+    def fake_find_first(params_ptr: Any, radio_ptr: Any) -> Any:
+        state["params_size"] = int(params_ptr._obj.dwSize)
+        if not state["radios"]:
+            return None
+        radio_ptr._obj.value = state["radios"][0]
+        state["current_index"] = 0
+        return find_handle
+
+    def fake_find_next(handle: Any, radio_ptr: Any) -> int:
+        state["find_next_calls"].append(_handle_value(handle))
+        next_index = state["current_index"] + 1
+        if next_index >= len(state["radios"]):
+            return 0
+        state["current_index"] = next_index
+        radio_ptr._obj.value = state["radios"][next_index]
+        return 1
+
+    def fake_radio_close(handle: Any) -> int:
+        state["find_closed"].append(_handle_value(handle))
+        return 1
+
+    def fake_device_io_control(
+        radio: Any,
+        ioctl: Any,
+        in_ptr: Any,
+        in_size: Any,
+        out_ptr: Any,
+        out_size: Any,
+        returned_ptr: Any,
+        overlapped: Any,
+    ) -> int:
+        index = state["current_index"]
+        state["dio_calls"].append(
+            {
+                "radio": _handle_value(radio),
+                "ioctl": int(ioctl),
+                "addr": int(in_ptr._obj.ullLong),
+                "in_size": int(in_size),
+                "out_ptr": out_ptr,
+                "out_size": int(out_size),
+                "returned_ptr": returned_ptr,
+                "overlapped": overlapped,
+            }
+        )
+        ok, error = state["results"][index] if index < len(state["results"]) else (False, 1167)
+        if not ok:
+            state["failure_errors"].append(error)
+        return 1 if ok else 0
+
+    def fake_close_handle(handle: Any) -> int:
+        state["closed"].append(_handle_value(handle))
+        return 1
+
+    def fake_last_error() -> int:
+        if state["error_index"] < len(state["failure_errors"]):
+            error = state["failure_errors"][state["error_index"]]
+            state["error_index"] += 1
+            return error
+        return state["no_radio_error"]
+
+    bthprops = SimpleNamespace(
+        BluetoothFindFirstRadio=fake_find_first,
+        BluetoothFindNextRadio=fake_find_next,
+        BluetoothFindRadioClose=fake_radio_close,
+    )
+    kernel32 = SimpleNamespace(
+        DeviceIoControl=fake_device_io_control,
+        CloseHandle=fake_close_handle,
+    )
+    monkeypatch.setattr(
+        bluetooth_manager, "_load_bluetooth_disconnect_api", lambda: (bthprops, kernel32)
+    )
+    monkeypatch.setattr(bluetooth_manager, "_win32_last_error", fake_last_error)
+    return state
+
+
+def test_disconnect_controller_success_sends_ioctl_with_ullong_mac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = install_disconnect_api(monkeypatch, radios=[101], results=[(True, 0)])
+
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+
+    assert ok is True
+    assert "Enlace Bluetooth cortado" in message
+    assert state["params_size"] == ctypes.sizeof(bluetooth_manager.BLUETOOTH_FIND_RADIO_PARAMS) == 4
+    assert len(state["dio_calls"]) == 1
+    call = state["dio_calls"][0]
+    assert call["radio"] == 101
+    assert call["ioctl"] == 0x41000C == bluetooth_manager.IOCTL_BTH_DISCONNECT_DEVICE
+    assert call["addr"] == int(compact(MAC2), 16)
+    assert call["in_size"] == 8
+    assert call["out_ptr"] is None and call["out_size"] == 0
+    assert call["returned_ptr"] is not None and call["overlapped"] is None
+    assert state["closed"] == [101]
+    assert state["find_closed"] == [9001]
+
+
+def test_disconnect_controller_tries_all_radios_and_closes_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = install_disconnect_api(
+        monkeypatch,
+        radios=[101, 102],
+        results=[(False, 1167), (True, 0)],
+    )
+
+    ok, message = bluetooth_manager.disconnect_controller("aa-bb-cc-dd-ee-05")
+
+    assert ok is True
+    assert "Enlace Bluetooth cortado" in message
+    assert [call["radio"] for call in state["dio_calls"]] == [101, 102]
+    assert all(call["addr"] == 0xAABBCCDDEE05 for call in state["dio_calls"])
+    assert state["closed"] == [101, 102]
+    assert state["find_next_calls"] == [9001]
+    assert state["find_closed"] == [9001]
+
+
+@pytest.mark.parametrize("error_code", [1167, 1168])
+def test_disconnect_controller_already_disconnected_is_success_noop(
+    monkeypatch: pytest.MonkeyPatch, error_code: int
+) -> None:
+    state = install_disconnect_api(monkeypatch, radios=[101], results=[(False, error_code)])
+
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+
+    assert ok is True
+    assert message == "El mando ya estaba desconectado o fuera de alcance."
+    assert state["closed"] == [101]
+    assert state["find_closed"] == [9001]
+
+
+@pytest.mark.parametrize(
+    ("error_code", "fragment"),
+    [
+        (6, "handle de Bluetooth no válido"),
+        (5, "administrador"),
+        (87, "código Win32 87"),
+    ],
+)
+def test_disconnect_controller_maps_errors_to_human_messages(
+    monkeypatch: pytest.MonkeyPatch, error_code: int, fragment: str
+) -> None:
+    state = install_disconnect_api(monkeypatch, radios=[101], results=[(False, error_code)])
+
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+
+    assert ok is False
+    assert fragment in message
+    assert state["closed"] == [101]
+    assert state["find_closed"] == [9001]
+
+
+def test_disconnect_controller_no_radio_invalid_mac_and_loader_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = install_disconnect_api(monkeypatch, radios=[], no_radio_error=259)
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+    assert ok is False
+    assert "No se encontró ningún adaptador Bluetooth activo" in message
+    assert state["params_size"] == 4
+    assert state["dio_calls"] == []
+    assert state["find_closed"] == []
+
+    ok, message = bluetooth_manager.disconnect_controller("not-a-mac")
+    assert ok is False and "MAC" in message
+
+    def broken_loader() -> tuple[Any, Any]:
+        raise OSError("bthprops.cpl ausente")
+
+    monkeypatch.setattr(bluetooth_manager, "_load_bluetooth_disconnect_api", broken_loader)
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+    assert ok is False
+    assert "No se pudo cargar la API Bluetooth" in message
+
+
+def test_disconnect_controller_ioctl_exception_still_closes_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = install_disconnect_api(monkeypatch)
+    closed: list[int] = []
+
+    def exploding_ioctl(*_args: Any) -> int:
+        raise OSError("DeviceIoControl boom")
+
+    def fake_close(handle: Any) -> int:
+        closed.append(_handle_value(handle))
+        return 1
+
+    bthprops = SimpleNamespace(
+        BluetoothFindFirstRadio=lambda params_ptr, radio_ptr: (
+            setattr(radio_ptr._obj, "value", 101) or 9001
+        ),
+        BluetoothFindNextRadio=lambda *_args: 0,
+        BluetoothFindRadioClose=lambda handle: state["find_closed"].append(_handle_value(handle)) or 1,
+    )
+    kernel32 = SimpleNamespace(DeviceIoControl=exploding_ioctl, CloseHandle=fake_close)
+    monkeypatch.setattr(
+        bluetooth_manager, "_load_bluetooth_disconnect_api", lambda: (bthprops, kernel32)
+    )
+
+    ok, message = bluetooth_manager.disconnect_controller(MAC2)
+
+    assert ok is False
+    assert "No se pudo enviar IOCTL_BTH_DISCONNECT_DEVICE" in message
+    assert closed == [101]
+    assert state["find_closed"] == [9001]
+
+
+def test_manager_power_off_emits_states_and_runs_off_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main_thread = threading.get_ident()
+    worker_threads: list[int] = []
+    called: list[str] = []
+
+    def fake_disconnect(mac: str) -> tuple[bool, str]:
+        called.append(mac)
+        worker_threads.append(threading.get_ident())
+        return True, "Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente."
+
+    monkeypatch.setattr(bluetooth_manager, "disconnect_controller", fake_disconnect)
+    manager = make_manager()
+    statuses: list[ConnectionStatus] = []
+    profile = make_profile(mac=MAC2)
+
+    outcome = asyncio.run(manager.power_off(profile, statuses.append))
+
+    assert called == [MAC2]
+    assert worker_threads and worker_threads[0] != main_thread
+    assert outcome.success is True
+    assert outcome.state is ConnectionState.OFF
+    assert "Emparejamiento conservado" in outcome.detail
+    assert [status.state for status in statuses] == [
+        ConnectionState.DISCONNECTING,
+        ConnectionState.OFF,
+    ]
+    assert statuses[0].state.label == "Desconectando..."
+    assert statuses[1].state.label == "Apagado / Desconectado"
+
+
+def test_manager_power_off_failure_and_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = make_manager()
+    profile = make_profile(mac=MAC2)
+
+    monkeypatch.setattr(
+        bluetooth_manager,
+        "disconnect_controller",
+        lambda mac: (False, "Windows denegó el acceso al adaptador Bluetooth. Ejecuta Super Connect como administrador."),
+    )
+    statuses: list[ConnectionStatus] = []
+    outcome = asyncio.run(manager.power_off(profile, statuses.append))
+    assert outcome.success is False
+    assert outcome.state is ConnectionState.ERROR
+    assert "administrador" in outcome.message
+    assert [status.state for status in statuses] == [
+        ConnectionState.DISCONNECTING,
+        ConnectionState.ERROR,
+    ]
+
+    def exploding_disconnect(mac: str) -> tuple[bool, str]:
+        raise RuntimeError("radio boom")
+
+    monkeypatch.setattr(bluetooth_manager, "disconnect_controller", exploding_disconnect)
+    statuses = []
+    outcome = asyncio.run(manager.power_off(profile, statuses.append))
+    assert outcome.success is False
+    assert outcome.state is ConnectionState.ERROR
+    assert "No se pudo desconectar" in outcome.message
+    assert "RuntimeError: radio boom" in outcome.detail
+    assert [status.state for status in statuses] == [
+        ConnectionState.DISCONNECTING,
+        ConnectionState.ERROR,
+    ]
+
+
+def test_manager_power_off_callback_exception_does_not_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bluetooth_manager, "disconnect_controller", lambda mac: (True, "Enlace Bluetooth cortado.")
+    )
+
+    def exploding_callback(status: ConnectionStatus) -> None:
+        raise RuntimeError("UI callback failure")
+
+    outcome = asyncio.run(make_manager().power_off(make_profile(), exploding_callback))
+    assert outcome.success is True and outcome.state is ConnectionState.OFF
 
 
 # --------------------------------------------------------------------------

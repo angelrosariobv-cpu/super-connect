@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -142,6 +143,27 @@ class FakeManager:
         await asyncio.sleep(0.15)
         return list(self.PAIRED)
 
+    async def power_off(self, profile, on_progress=None, **kwargs):
+        message = (
+            "Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente."
+        )
+        if on_progress is not None:
+            on_progress(
+                ConnectionStatus(
+                    ConnectionState.DISCONNECTING,
+                    "Desconectando...",
+                    f"Cortando el enlace Bluetooth de «{profile.alias}» (el emparejamiento se conserva)…",
+                )
+            )
+            on_progress(
+                ConnectionStatus(
+                    ConnectionState.OFF,
+                    "Apagado / Desconectado",
+                    f"«{profile.alias}»: {message} Emparejamiento conservado.",
+                )
+            )
+        return SimpleNamespace(success=True, state=ConnectionState.OFF, message=message, detail=message)
+
     async def scan_pairing(self, duration: float = 12.0, on_device=None) -> list[DiscoveredDevice]:
         for index, device in enumerate(self.SCAN):
             await asyncio.sleep(0.28 if index else 0.2)
@@ -216,11 +238,21 @@ def make_main_screenshot(raw_dir: Path, app: QApplication) -> Path:
             "(MAC o nombre «Wireless Controller»)…",
         ),
     )
+    window._apply_card_status(
+        ids[4],
+        ConnectionStatus(
+            ConnectionState.OFF,
+            "Apagado / Desconectado",
+            "Enlace Bluetooth cortado. El mando entrará en suspensión o se "
+            "apagará automáticamente. Emparejamiento conservado.",
+        ),
+    )
     for text, level in (
         ("PS4 Azul de mi primo: BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0).", "info"),
         ("PS4 Azul de mi primo: «PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado. Custom pairing (CONFIRM_ONLY) status: PAIRED.", "success"),
         ("DualSense Living: Desemparejando «DualSense Living» y eliminando nodos PnP fantasma…", "warning"),
         ("Clon PS4 Negro: Buscando «Clon PS4 Negro» por Classic HID + BLE (MAC o nombre «Wireless Controller»)…", "info"),
+        ("Temu Pro: Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente. Emparejamiento conservado.", "success"),
     ):
         window._log(text, level)
 

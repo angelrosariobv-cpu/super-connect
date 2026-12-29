@@ -392,6 +392,32 @@ QFrame#statusPill[state="connected"] QLabel#pillDot {
     background-color: #22C55E;
 }
 
+QFrame#statusPill[state="disconnecting"] {
+    background-color: rgba(249, 115, 22, 0.12);
+    border-color: rgba(249, 115, 22, 0.46);
+}
+
+QFrame#statusPill[state="disconnecting"] QLabel#pillText {
+    color: #FDBA74;
+}
+
+QFrame#statusPill[state="disconnecting"] QLabel#pillDot {
+    background-color: #FB923C;
+}
+
+QFrame#statusPill[state="off"] {
+    background-color: rgba(100, 116, 139, 0.12);
+    border-color: rgba(100, 116, 139, 0.34);
+}
+
+QFrame#statusPill[state="off"] QLabel#pillText {
+    color: #A3B1C6;
+}
+
+QFrame#statusPill[state="off"] QLabel#pillDot {
+    background-color: #64748B;
+}
+
 QFrame#statusPill[state="error"] {
     background-color: rgba(239, 68, 68, 0.12);
     border-color: rgba(239, 68, 68, 0.48);
@@ -468,6 +494,32 @@ QPushButton#reconnectButton:disabled {
                                 stop: 0 #3B2820, stop: 0.6 #36251F, stop: 1 #403026);
     color: #D2A994;
     border: 1px solid #573A2D;
+}
+
+QPushButton#powerButton {
+    background-color: rgba(15, 23, 39, 0.92);
+    border: 1px solid #24324A;
+    border-radius: 13px;
+    padding: 0 10px;
+    color: #B7C6DC;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+QPushButton#powerButton:hover {
+    background-color: rgba(239, 68, 68, 0.11);
+    border-color: rgba(239, 68, 68, 0.58);
+    color: #FCA5A5;
+}
+
+QPushButton#powerButton:pressed {
+    background-color: rgba(239, 68, 68, 0.18);
+}
+
+QPushButton#powerButton:disabled {
+    background-color: rgba(14, 20, 34, 0.70);
+    border-color: #1B2639;
+    color: #52627A;
 }
 
 QPushButton#toolButton,

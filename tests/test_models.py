@@ -133,11 +133,15 @@ def test_connection_status_labels_and_busy_flags() -> None:
     assert ConnectionState.SEARCHING.label == "Buscando mando en pairing..."
     assert ConnectionState.PAIRING.label == "Emparejando..."
     assert ConnectionState.CONNECTED.label == "Conectado"
+    assert ConnectionState.DISCONNECTING.label == "Desconectando..."
+    assert ConnectionState.OFF.label == "Apagado / Desconectado"
     assert ConnectionState.ERROR.label == "Error"
     assert ConnectionState.CLEANING.is_busy
     assert ConnectionState.WAITING.is_busy
     assert ConnectionState.SEARCHING.is_busy
     assert ConnectionState.PAIRING.is_busy
+    assert ConnectionState.DISCONNECTING.is_busy
+    assert not ConnectionState.OFF.is_busy
     assert not ConnectionState.READY.is_busy
     assert not ConnectionState.CONNECTED.is_busy
     assert not ConnectionState.ERROR.is_busy

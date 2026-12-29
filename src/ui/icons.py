@@ -48,6 +48,7 @@ ICON_NAMES: Final[tuple[str, ...]] = (
     "lock",
     "copy",
     "stop",
+    "power",
 )
 
 
@@ -283,6 +284,11 @@ def draw_named_icon(painter: QPainter, name: str, color: QColor | str) -> None:
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(tint)
         painter.drawRoundedRect(QRectF(6.4, 6.4, 11.2, 11.2), 2.2, 2.2)
+    elif name == "power":
+        # Power symbol: open ring at the top + vertical stroke.
+        painter.setPen(_pen(tint, 2.1))
+        painter.drawArc(QRectF(4.2, 4.8, 15.6, 15.6), 130 * 16, 280 * 16)
+        painter.drawLine(QPointF(12.0, 2.8), QPointF(12.0, 11.6))
     else:  # pragma: no cover - developer safety net
         raise KeyError(f"Icono no soportado: {name}")
     painter.restore()

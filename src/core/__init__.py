@@ -6,6 +6,7 @@ from src.core.models import (
     ConnectionStatus,
     ControllerProfile,
     DeviceType,
+    DisconnectOutcome,
     DiscoveredDevice,
     ReconnectOutcome,
 )
@@ -16,6 +17,7 @@ __all__ = [
     "ConnectionStatus",
     "ControllerProfile",
     "DeviceType",
+    "DisconnectOutcome",
     "DiscoveredDevice",
     "ReconnectOutcome",
 ]
