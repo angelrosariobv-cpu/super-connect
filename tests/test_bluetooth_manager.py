@@ -10,10 +10,13 @@ import pytest
 from src.core import bluetooth_manager, pnp_cleaner
 from src.core.bluetooth_manager import (
     BluetoothManager,
+    _candidate_from_aep_info,
     _candidate_from_ble_detection,
     _candidate_from_watcher_info,
+    _extract_aep_mac,
     _pair_status_message,
     _parse_watcher_info,
+    match_aep_device_identity,
     match_device_identity,
     parse_windows_bluetooth_records,
     profile_match_names,
@@ -27,6 +30,7 @@ from src.core.models import (
 )
 from src.core.pnp_cleaner import (
     CacheCleanResult,
+    ClassicInquiryDevice,
     CleanupResult,
     PnpCleanerError,
     PnpNode,
@@ -329,11 +333,13 @@ def make_watcher_info(
     *,
     pairing: FakePairing | None = None,
     paired: bool = False,
+    properties: dict[str, Any] | None = None,
 ) -> Any:
     return SimpleNamespace(
         id=f"Bluetooth#Bluetooth02:00:00:00:00:aa-{mac.lower()}",
         name=name,
         pairing=pairing if pairing is not None else FakePairing(is_paired=paired),
+        properties=properties,
     )
 
 
@@ -375,18 +381,28 @@ def install_live_search(
     *,
     unpaired: list[Any] | None = None,
     paired: list[Any] | None = None,
+    aep: list[Any] | None = None,
     ble: list[tuple[Any, Any]] | None = None,
     classic_error: BaseException | None = None,
     ble_start_error: BaseException | None = None,
     ble_devices: list[Any] | None = None,
+    from_id_results: dict[str, Any] | None = None,
 ) -> tuple[Any, type[FakeBluetoothLEDevice]]:
-    """Install fake WinRT watchers, selector APIs and BleakScanner."""
+    """Install fake AEP watchers, DeviceInformation and BleakScanner."""
 
     created = SimpleNamespace(
         watchers=[],
         scanners=[],
-        selectors=[],
-        plan={SELECTOR_UNPAIRED: list(unpaired or []), SELECTOR_PAIRED: list(paired or [])},
+        aqs_filter="",
+        requested_properties=[],
+        kind=None,
+        plan={
+            bluetooth_manager._CLASSIC_AEP_AQS: (
+                list(unpaired or []) + list(paired or []) + list(aep or [])
+            )
+        },
+        from_id_results=dict(from_id_results or {}),
+        from_id_calls=[],
     )
 
     class FakeWatcher:
@@ -394,11 +410,15 @@ def install_live_search(
             self.selector = selector
             self.infos = infos
             self.handlers: list[Any] = []
+            self.updated_handlers: list[Any] = []
             self.started = False
             self.stopped = False
 
         def add_added(self, handler: Any) -> None:
             self.handlers.append(handler)
+
+        def add_updated(self, handler: Any) -> None:
+            self.updated_handlers.append(handler)
 
         def start(self) -> None:
             self.started = True
@@ -416,25 +436,31 @@ def install_live_search(
             self.stopped = True
 
     class FakeBluetoothDevice:
-        @staticmethod
-        def get_device_selector_from_pairing_state(pairing_state: bool) -> str:
-            selector = SELECTOR_PAIRED if pairing_state else SELECTOR_UNPAIRED
-            created.selectors.append(selector)
-            return selector
-
-        @staticmethod
-        def get_device_selector() -> str:
-            created.selectors.append(SELECTOR_PAIRED)
-            return SELECTOR_PAIRED
+        @classmethod
+        async def from_bluetooth_address_async(cls, mac_int: int) -> Any:
+            return None
 
     class FakeDeviceInformation:
         @staticmethod
-        def create_watcher(selector: str, properties: list[str], kind: Any) -> Any:
+        def create_watcher(aqs_filter: str, properties: list[str], kind: Any) -> Any:
+            created.aqs_filter = aqs_filter
+            created.requested_properties = list(properties)
+            created.kind = kind
             if classic_error is not None:
                 raise classic_error
-            watcher = FakeWatcher(selector, created.plan.get(selector, []))
+            watcher = FakeWatcher(aqs_filter, created.plan.get(aqs_filter, []))
             created.watchers.append(watcher)
             return watcher
+
+        @staticmethod
+        async def create_from_id_async(identifier: str) -> Any:
+            created.from_id_calls.append(identifier)
+            return created.from_id_results.get(identifier)
+
+    class FakeBluetoothAdapter:
+        @staticmethod
+        async def get_default_async() -> Any:
+            return SimpleNamespace(bluetooth_address=0x0200000000AA)
 
     class FakeBleakScanner:
         def __init__(self, detection_callback: Any = None, scanning_mode: str = "active") -> None:
@@ -462,6 +488,7 @@ def install_live_search(
     FakeBluetoothLEDevice.queue = list(ble_devices or [])
     FakeBluetoothLEDevice.calls = []
     monkeypatch.setattr(bluetooth_manager, "BluetoothDevice", FakeBluetoothDevice)
+    monkeypatch.setattr(bluetooth_manager, "BluetoothAdapter", FakeBluetoothAdapter)
     monkeypatch.setattr(bluetooth_manager, "DeviceInformation", FakeDeviceInformation)
     monkeypatch.setattr(
         bluetooth_manager,
@@ -486,6 +513,8 @@ def make_manager(**overrides: Any) -> BluetoothManager:
         "search_timeout": 0.25,
         "unpair_timeout": 0.25,
         "pair_retry_delay": 0.0,
+        "inquiry_fallback_delay": 6.0,
+        "inquiry_timeout_multiplier": 4,
     }
     settings.update(overrides)
     return BluetoothManager(**settings)
@@ -602,6 +631,304 @@ def test_candidate_from_ble_detection_matches_mac_or_rotated_name() -> None:
     assert _candidate_from_ble_detection(profile, unmatched_device, unmatched_adv) is None
 
 
+def test_extract_aep_mac_prefers_property_and_falls_back_to_id() -> None:
+    info_with_property = SimpleNamespace(
+        id="Bluetooth#Bluetooth02:00:00:00:00:aa-aa:bb:cc:dd:ee:99",
+        name="Pro Controller",
+        properties={"System.Devices.Aep.DeviceAddress": "AA-BB-CC-DD-EE-05"},
+    )
+    assert _extract_aep_mac(info_with_property) == "AA:BB:CC:DD:EE:05"
+
+    info_with_numeric_property = SimpleNamespace(
+        id="Bluetooth#Bluetooth02:00:00:00:00:aa-aa:bb:cc:dd:ee:99",
+        name="Pro Controller",
+        properties={"System.Devices.Aep.DeviceAddress": 0xAABBCCDDEE07},
+    )
+    assert _extract_aep_mac(info_with_numeric_property) == "AA:BB:CC:DD:EE:07"
+
+    # Real winsdk 1.0.0b10 returns opaque boxed Objects for AEP properties; the
+    # id always embeds the real MAC as the trailing segment.
+    info_opaque = SimpleNamespace(
+        id="Bluetooth#Bluetooth02:00:00:00:00:aa-AA:BB:CC:DD:EE:06",
+        name="Pro Controller",
+        properties={"System.Devices.Aep.DeviceAddress": object()},
+    )
+    assert _extract_aep_mac(info_opaque) == "AA:BB:CC:DD:EE:06"
+
+    info_compact_id = SimpleNamespace(
+        id="Bluetooth#Bluetooth02:00:00:00:00:aa-aabbccddee08",
+        name="Pro Controller",
+        properties=None,
+    )
+    assert _extract_aep_mac(info_compact_id) == "AA:BB:CC:DD:EE:08"
+
+
+def test_match_aep_device_identity_contains_pro_controller_and_saved_names() -> None:
+    switch_profile = make_profile(
+        mac=MAC2,
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    rotated_mac = MAC9
+    # Saved alias "Switch Pro" does not appear in "Pro Controller"; the virtual
+    # Pro Controller match covers the user's exact scenario.
+    assert match_aep_device_identity(
+        switch_profile, name="Pro Controller", mac=rotated_mac
+    ) == ("name", "Pro Controller")
+    assert match_aep_device_identity(
+        switch_profile, name="Pro Controller (Bluetooth)", mac=rotated_mac
+    ) == ("name", "Pro Controller")
+    assert match_aep_device_identity(
+        switch_profile, name="Nintendo Switch Pro Controller", mac=rotated_mac
+    ) == ("name", "Switch Pro")
+    assert match_aep_device_identity(
+        switch_profile, name="Otro Mando", mac=MAC2
+    ) == ("mac", MAC2)
+    assert match_aep_device_identity(
+        switch_profile, name="DualSense Wireless Controller", mac=rotated_mac
+    ) is None
+
+    hybrid_profile = make_profile(
+        mac=MAC2,
+        alias="Temu Pro",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.AUTO,
+        device_type=DeviceType.HYBRID,
+    )
+    assert match_aep_device_identity(
+        hybrid_profile, name="Gamepad Pro (Bluetooth)", mac=rotated_mac
+    ) == ("name", "Gamepad Pro")
+    assert match_aep_device_identity(
+        hybrid_profile, name="Gamepad", mac=rotated_mac
+    ) == ("name", "Gamepad Pro")
+
+    ds4_profile = make_profile(
+        mac=MAC2,
+        alias="PS4 Azul",
+        original_name="Wireless Controller",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.DUALSHOCK4,
+    )
+    # Conflicting brands must not match via substring ("Xbox Wireless Controller").
+    assert match_aep_device_identity(
+        ds4_profile, name="Xbox Wireless Controller", mac=rotated_mac
+    ) is None
+    assert match_aep_device_identity(
+        ds4_profile, name="Wireless Controller", mac=rotated_mac
+    ) == ("name", "Wireless Controller")
+    assert match_aep_device_identity(
+        ds4_profile, name="Pro Controller", mac=rotated_mac
+    ) is None
+
+
+def test_candidate_from_aep_info_uses_property_mac_and_pairing_object() -> None:
+    pairing = FakePairing(status="PAIRED")
+    info = SimpleNamespace(
+        id="Bluetooth#Bluetooth02:00:00:00:00:aa-aa:bb:cc:dd:ee:99",
+        name="Pro Controller",
+        pairing=pairing,
+        properties={"System.Devices.Aep.DeviceAddress": "AA-BB-CC-DD-EE-02"},
+    )
+    profile = make_profile(mac=MAC2, original_name="Wireless Controller")
+    candidate = _candidate_from_aep_info(profile, info)
+    assert candidate is not None
+    assert candidate.matched_by == "mac"
+    assert candidate.mac == MAC2
+    assert candidate.transport == "classic"
+    assert candidate.device_info is info
+
+    switch_profile = make_profile(
+        mac="AA:BB:CC:DD:EE:10",
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    rotated = make_watcher_info(
+        "Pro Controller",
+        "AA:BB:CC:DD:EE:99",
+        pairing=FakePairing(status="PAIRED"),
+    )
+    candidate = _candidate_from_aep_info(switch_profile, rotated)
+    assert candidate is not None
+    assert candidate.matched_by == "name"
+    assert candidate.matched_value == "Pro Controller"
+    assert candidate.mac == "AA:BB:CC:DD:EE:99"
+
+
+def test_aep_live_search_matches_pro_controller_and_logs_real_mac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pairing = FakePairing(status="PAIRED")
+    rotated_mac = "AA:BB:CC:DD:EE:99"
+    info = make_watcher_info("Pro Controller", rotated_mac, pairing=pairing)
+    install_live_search(monkeypatch, aep=[info])
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:10",
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(
+        make_manager()._search_and_pair(profile, ("classic",), statuses.append)
+    )
+
+    assert result.success is True
+    assert result.transport == "classic"
+    assert result.matched_by == "name"
+    assert result.matched_value == "Pro Controller"
+    assert result.candidate_mac == rotated_mac
+    assert result.candidate_name == "Pro Controller"
+    assert pairing.custom.pair_calls == ["CONFIRM_ONLY"]
+    assert pairing.custom.request_args[0].accept_calls == 1
+    assert [status.state for status in statuses] == [
+        ConnectionState.SEARCHING,
+        ConnectionState.PAIRING,
+    ]
+    assert "Mando encontrado: «Pro Controller»" in statuses[1].detail
+    assert f"MAC real {rotated_mac}" in statuses[1].detail
+    assert "encontrado por nombre «Pro Controller»" in statuses[1].detail
+
+
+def test_classic_inquiry_fallback_finds_and_pairs_rotated_mac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rotated_mac = "AA:BB:CC:DD:EE:77"
+    expected_aep_id = "Bluetooth#Bluetooth02:00:00:00:00:aa-aa:bb:cc:dd:ee:77"
+    fallback_pairing = FakePairing(status="PAIRED")
+    fallback_info = make_watcher_info("Pro Controller", rotated_mac, pairing=fallback_pairing)
+    created, fake_ledevice = install_live_search(
+        monkeypatch,
+        from_id_results={expected_aep_id: fallback_info},
+    )
+    inquiry_calls: list[int] = []
+
+    def fake_inquiry(*, timeout_multiplier: int = 4) -> list[ClassicInquiryDevice]:
+        inquiry_calls.append(timeout_multiplier)
+        return [
+            ClassicInquiryDevice(name="Otro Mando", mac="AA:BB:CC:DD:EE:66"),
+            ClassicInquiryDevice(name="Pro Controller", mac=rotated_mac, remembered=False),
+        ]
+
+    monkeypatch.setattr(pnp_cleaner, "inquiry_classic_devices", fake_inquiry)
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:10",
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    manager = make_manager(
+        search_timeout=0.8,
+        inquiry_fallback_delay=0.03,
+        inquiry_timeout_multiplier=4,
+        classic_timeout=0.5,
+    )
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(manager._search_and_pair(profile, ("classic",), statuses.append))
+
+    assert result.success is True
+    assert result.transport == "classic"
+    assert result.matched_by == "name"
+    assert result.matched_value == "Pro Controller"
+    assert result.candidate_mac == rotated_mac
+    assert result.candidate_name == "Pro Controller"
+    assert inquiry_calls == [4]
+    assert created.from_id_calls == [expected_aep_id]
+    assert created.aqs_filter == bluetooth_manager._CLASSIC_AEP_AQS
+    assert fallback_pairing.custom.pair_calls == ["CONFIRM_ONLY"]
+    assert fallback_pairing.custom.request_args[0].accept_calls == 1
+    assert fake_ledevice.calls == []
+    assert len(created.watchers) == 1 and created.watchers[0].stopped
+    assert len(created.scanners) == 0
+    assert [status.state for status in statuses] == [
+        ConnectionState.SEARCHING,
+        ConnectionState.PAIRING,
+    ]
+    assert "MAC real AA:BB:CC:DD:EE:77" in statuses[1].detail
+
+
+def test_classic_inquiry_fallback_builds_aep_id_without_watcher_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Same fallback, but resolution via create_from_id_async fails and the
+    # BluetoothDevice.from_bluetooth_address_async path also returns None.
+    rotated_mac = "AA:BB:CC:DD:EE:78"
+    created, fake_ledevice = install_live_search(monkeypatch)
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "inquiry_classic_devices",
+        lambda *, timeout_multiplier=4: [
+            ClassicInquiryDevice(name="Pro Controller", mac=rotated_mac)
+        ],
+    )
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:10",
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    manager = make_manager(
+        search_timeout=0.5,
+        inquiry_fallback_delay=0.02,
+        inquiry_timeout_multiplier=4,
+    )
+    result = asyncio.run(manager._search_and_pair(profile, ("classic",), None))
+
+    assert result.success is False
+    assert result.code == "classic_open_failed"
+    assert result.matched_by == "name"
+    assert result.candidate_mac == rotated_mac
+    assert "Pro Controller" in result.message
+    assert rotated_mac in result.message
+    expected_aep_id = "Bluetooth#Bluetooth02:00:00:00:00:aa-aa:bb:cc:dd:ee:78"
+    assert created.from_id_calls == [expected_aep_id]
+    assert fake_ledevice.calls == []
+
+
+def test_classic_inquiry_fallback_respects_delay_without_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_live_search(monkeypatch)
+    calls: list[int] = []
+
+    def fake_inquiry(*, timeout_multiplier: int = 4) -> list[ClassicInquiryDevice]:
+        calls.append(timeout_multiplier)
+        return [ClassicInquiryDevice(name="Otro Mando", mac="AA:BB:CC:DD:EE:66")]
+
+    monkeypatch.setattr(pnp_cleaner, "inquiry_classic_devices", fake_inquiry)
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:10",
+        alias="Switch Pro",
+        original_name="",
+        protocol=ConnectionProtocol.CLASSIC,
+        device_type=DeviceType.SWITCH_PRO,
+    )
+    manager = make_manager(
+        search_timeout=0.35,
+        inquiry_fallback_delay=0.04,
+        inquiry_timeout_multiplier=4,
+    )
+    result = asyncio.run(manager._search_and_pair(profile, ("classic",), None))
+
+    assert result.success is False
+    assert result.code == "not_found"
+    assert calls == [4]
+
+
+def test_default_inquiry_fallback_is_six_seconds_and_multiplier_four() -> None:
+    manager = BluetoothManager()
+    assert manager._inquiry_fallback_delay == 6.0
+    assert manager._inquiry_timeout_multiplier == 4
+
+
 @pytest.mark.parametrize(
     ("status", "expected_success", "fragment"),
     [
@@ -651,9 +978,13 @@ def test_classic_live_search_matches_by_mac_and_pairs_through_device_information
     assert pairing.custom.handlers == []
     assert pairing.unpair_calls == 0
     assert fake_ledevice.calls == []
-    assert created.selectors == [SELECTOR_UNPAIRED, SELECTOR_PAIRED]
-    assert len(created.watchers) == 2
-    assert all(watcher.started and watcher.stopped for watcher in created.watchers)
+    assert created.aqs_filter == bluetooth_manager._CLASSIC_AEP_AQS
+    assert created.requested_properties == bluetooth_manager._CLASSIC_AEP_PROPERTIES
+    assert created.kind == 5
+    assert len(created.watchers) == 1
+    watcher = created.watchers[0]
+    assert watcher.started and watcher.stopped
+    assert watcher.updated_handlers
     assert created.scanners == []
     assert [status.state for status in statuses] == [
         ConnectionState.SEARCHING,
@@ -691,9 +1022,12 @@ def test_classic_live_search_uses_paired_selector_and_matches_rotated_name(
     assert result.matched_value == "Gamepad Pro"
     assert result.candidate_mac == rotated_mac
     assert pairing.pair_calls == 1
-    assert created.selectors == [SELECTOR_UNPAIRED, SELECTOR_PAIRED]
-    assert len(created.watchers) == 2
-    assert all(watcher.stopped for watcher in created.watchers)
+    assert created.aqs_filter == bluetooth_manager._CLASSIC_AEP_AQS
+    assert len(created.watchers) == 1
+    watcher = created.watchers[0]
+    assert watcher.stopped and watcher.updated_handlers
+    assert "Mando encontrado: «gamepad-pro»" in statuses[1].detail
+    assert f"MAC real {rotated_mac}" in statuses[1].detail
     assert "encontrado por nombre «Gamepad Pro»" in statuses[1].detail
     assert "vía Classic HID" in statuses[1].detail
 
@@ -869,7 +1203,7 @@ def test_classic_live_search_timeout_reports_not_found(monkeypatch: pytest.Monke
     assert "No se detectó" in result.message
     assert "Classic HID" in result.message
     assert [status.state for status in statuses] == [ConnectionState.SEARCHING]
-    assert len(created.watchers) == 2 and all(watcher.stopped for watcher in created.watchers)
+    assert len(created.watchers) == 1 and created.watchers[0].stopped
 
 
 def test_auto_live_search_runs_classic_and_ble_in_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -895,7 +1229,8 @@ def test_auto_live_search_runs_classic_and_ble_in_parallel(monkeypatch: pytest.M
     assert result.candidate_mac == "AA:BB:CC:DD:EE:77"
     assert pairing.pair_calls == 1
     assert ble_device.closed is True
-    assert len(created.watchers) == 2 and all(watcher.stopped for watcher in created.watchers)
+    assert len(created.watchers) == 1 and created.watchers[0].stopped
+    assert created.watchers[0].updated_handlers
     assert len(created.scanners) == 1
     scanner = created.scanners[0]
     assert scanner.started and scanner.stopped and scanner.scanning_mode == "active"

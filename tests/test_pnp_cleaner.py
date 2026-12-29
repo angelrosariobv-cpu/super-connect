@@ -18,7 +18,9 @@ from src.core.pnp_cleaner import (
     UnpairResult,
     _run_powershell_json,
     find_device_nodes,
+    inquiry_classic_devices,
     list_bluetooth_pnp_records,
+    mac_from_ull,
     node_matches_mac,
     parse_node_records,
     remove_device,
@@ -570,3 +572,135 @@ def test_remove_device_accepts_extra_instance_ids_with_mac_guard(monkeypatch: py
 
     assert [node.instance_id for node in result.removed] == [extra_valid]
     assert removed_ids == [extra_valid]
+
+# --------------------------------------------------------------------------
+# Win32 active Classic inquiry fallback (BluetoothFindFirstDevice)
+# --------------------------------------------------------------------------
+
+
+def test_mac_from_ull_and_inquiry_struct_sizes() -> None:
+    assert mac_from_ull(0xAABBCCDDEEFF) == "AA:BB:CC:DD:EE:FF"
+    assert mac_from_ull(0x123456789ABC) == "12:34:56:78:9A:BC"
+    assert ctypes.sizeof(pnp_cleaner.BLUETOOTH_DEVICE_SEARCH_PARAMS) == 40
+    assert ctypes.sizeof(pnp_cleaner.BLUETOOTH_DEVICE_INFO) == 560
+
+
+def test_inquiry_classic_devices_runs_active_win32_inquiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+    state = {"index": 0, "closed": None}
+    devices_data = [
+        ("Pro Controller", 0xAABBCCDDEE01, False, False, False),
+        ("Gamepad Pro", 0xAABBCCDDEE02, True, True, False),
+    ]
+
+    def fill_info(info: Any, entry: tuple[str, int, bool, bool, bool]) -> None:
+        name, address, remembered, authenticated, connected = entry
+        info.Address.ullLong = address
+        info.szName = name
+        info.fRemembered = int(remembered)
+        info.fAuthenticated = int(authenticated)
+        info.fConnected = int(connected)
+
+    class FakeFindFirst:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, search_pointer: Any, info_pointer: Any) -> int:
+            search = search_pointer._obj
+            captured["search"] = {
+                "dwSize": int(search.dwSize),
+                "fReturnAuthenticated": int(search.fReturnAuthenticated),
+                "fReturnRemembered": int(search.fReturnRemembered),
+                "fReturnUnknown": int(search.fReturnUnknown),
+                "fReturnConnected": int(search.fReturnConnected),
+                "fIssueInquiry": int(search.fIssueInquiry),
+                "cTimeoutMultiplier": int(search.cTimeoutMultiplier),
+                "hRadio": search.hRadio,
+            }
+            captured["info_size"] = int(info_pointer._obj.dwSize)
+            fill_info(info_pointer._obj, devices_data[0])
+            state["index"] = 1
+            return 4242
+
+    class FakeFindNext:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, handle: int, info_pointer: Any) -> int:
+            captured.setdefault("handles", []).append(handle)
+            if state["index"] >= len(devices_data):
+                return 0
+            fill_info(info_pointer._obj, devices_data[state["index"]])
+            state["index"] += 1
+            return 1
+
+    class FakeFindClose:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, handle: int) -> int:
+            state["closed"] = handle
+            return 1
+
+    class FakeLibrary:
+        BluetoothFindFirstDevice = FakeFindFirst()
+        BluetoothFindNextDevice = FakeFindNext()
+        BluetoothFindDeviceClose = FakeFindClose()
+
+    monkeypatch.setattr(pnp_cleaner, "_load_bthprops_library", lambda: FakeLibrary())
+
+    devices = inquiry_classic_devices(timeout_multiplier=4)
+
+    assert [device.name for device in devices] == ["Pro Controller", "Gamepad Pro"]
+    assert [device.mac for device in devices] == ["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]
+    assert devices[0].remembered is False
+    assert devices[1].remembered is True and devices[1].authenticated is True
+    assert captured["search"]["dwSize"] == ctypes.sizeof(pnp_cleaner.BLUETOOTH_DEVICE_SEARCH_PARAMS)
+    assert captured["search"]["fReturnAuthenticated"] == 1
+    assert captured["search"]["fReturnRemembered"] == 1
+    assert captured["search"]["fReturnUnknown"] == 1
+    assert captured["search"]["fReturnConnected"] == 1
+    assert captured["search"]["fIssueInquiry"] == 1
+    assert captured["search"]["cTimeoutMultiplier"] == 4
+    assert captured["search"]["hRadio"] is None
+    assert captured["info_size"] == ctypes.sizeof(pnp_cleaner.BLUETOOTH_DEVICE_INFO)
+    assert captured["handles"] == [4242, 4242]
+    assert state["closed"] == 4242
+
+
+def test_inquiry_classic_devices_clamps_multiplier_and_handles_missing_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, int] = {}
+
+    class FakeFindFirst:
+        argtypes: Any = None
+        restype: Any = None
+
+        def __call__(self, search_pointer: Any, info_pointer: Any) -> None:
+            captured["multiplier"] = int(search_pointer._obj.cTimeoutMultiplier)
+            return None
+
+    class FakeLibrary:
+        def __init__(self) -> None:
+            self.BluetoothFindFirstDevice = FakeFindFirst()
+            self.BluetoothFindNextDevice = lambda *_args: 0  # noqa: E731
+            self.BluetoothFindDeviceClose = lambda *_args: 1  # noqa: E731
+
+    monkeypatch.setattr(pnp_cleaner, "_load_bthprops_library", lambda: FakeLibrary())
+    assert inquiry_classic_devices(timeout_multiplier=0) == []
+    assert captured["multiplier"] == 1
+    assert inquiry_classic_devices(timeout_multiplier=999) == []
+    assert captured["multiplier"] == 48
+
+    def broken_loader() -> Any:
+        raise PnpCleanerError("bthprops.cpl ausente")
+
+    monkeypatch.setattr(pnp_cleaner, "_load_bthprops_library", broken_loader)
+    assert inquiry_classic_devices(timeout_multiplier=4) == []
+
+    class MissingFunctionsLibrary:
+        pass
+
+    monkeypatch.setattr(pnp_cleaner, "_load_bthprops_library", lambda: MissingFunctionsLibrary())
+    assert inquiry_classic_devices(timeout_multiplier=4) == []

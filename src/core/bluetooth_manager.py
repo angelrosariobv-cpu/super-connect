@@ -49,6 +49,7 @@ else:
 
 try:  # pragma: no cover - WinRT is only available on Windows
     from winsdk.windows.devices.bluetooth import (
+        BluetoothAdapter,
         BluetoothConnectionStatus,
         BluetoothDevice,
         BluetoothLEDevice,
@@ -59,6 +60,7 @@ try:  # pragma: no cover - WinRT is only available on Windows
         DevicePairingKinds,
     )
 except Exception as exc:  # pragma: no cover - allows importing modules on non-Windows
+    BluetoothAdapter = None  # type: ignore[assignment]
     BluetoothConnectionStatus = None  # type: ignore[assignment]
     BluetoothDevice = None  # type: ignore[assignment]
     BluetoothLEDevice = None  # type: ignore[assignment]
@@ -94,6 +96,8 @@ class PairingCandidate:
     device_info: Any = None
     paired: bool = False
     rssi: int | None = None
+    aep_id: str = ""
+    owner_object: Any = None
 
     @property
     def match_description(self) -> str:
@@ -139,6 +143,25 @@ _PLACEHOLDER_NAMES = frozenset({"mandobluetooth", "unknown", "desconocido"})
 _SCAN_CLASSIC = "classic"
 _SCAN_BLE = "ble"
 _BLE_OPEN_RETRIES = 3
+
+# Bluetooth Classic (BR/EDR) Association Endpoint protocol — the same query
+# Windows Settings uses for "Add a device". Unlike the old pairing-state
+# selector watcher, an AEP watcher on this protocol starts a real inquiry.
+_CLASSIC_AEP_AQS = 'System.Devices.Aep.ProtocolId:="{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}"'
+_CLASSIC_AEP_PROPERTIES = [
+    "System.Devices.Aep.DeviceAddress",
+    "System.Devices.Aep.IsConnected",
+]
+_AEP_DEVICE_ADDRESS_PROPERTY = "System.Devices.Aep.DeviceAddress"
+_DEFAULT_INQUIRY_FALLBACK_DELAY = 6.0
+_DEFAULT_INQUIRY_TIMEOUT_MULTIPLIER = 4
+_MAC_TOKEN_RE = re.compile(r"(?i)([0-9a-f]{2}(?:[:\-][0-9a-f]{2}){5})")
+_MAC_TAIL_12HEX_RE = re.compile(r"(?i)([0-9a-f]{12})$")
+_BRAND_KEYS: dict[str, tuple[str, ...]] = {
+    "xbox": ("xbox",),
+    "nintendo": ("nintendo", "switch", "joycon"),
+    "playstation": ("playstation", "dualsense", "dualshock", "sony", "ps4", "ps5"),
+}
 
 _PAIR_FAILURE_MESSAGES: dict[str, str] = {
     "AUTHENTICATION_TIMEOUT": (
@@ -399,9 +422,99 @@ def parse_windows_bluetooth_records(
     return devices
 
 
+def _extract_mac_from_aep_id(identifier: str) -> str:
+    """Extract the device MAC from an AEP id like ``Bluetooth#Bluetooth<radio>-<mac>``.
+
+    Accepts ``:`` or ``-`` separators and a trailing 12-hex-digit token.
+    """
+
+    text = str(identifier or "").strip()
+    tail = _MAC_TAIL_12HEX_RE.search(text)
+    if tail:
+        try:
+            return normalize_mac(tail.group(1))
+        except ValueError:
+            pass
+    matches = _MAC_TOKEN_RE.findall(text)
+    if matches:
+        try:
+            return normalize_mac(matches[-1])
+        except ValueError:
+            pass
+    return ""
+
+
 def _extract_mac_from_id(identifier: str) -> str:
-    match = _COLON_MAC_AT_END_RE.search(identifier or "")
-    return match.group(1).upper() if match else ""
+    return _extract_mac_from_aep_id(identifier)
+
+
+def _mac_from_aep_property_value(value: Any) -> str:
+    """Best-effort extraction of ``System.Devices.Aep.DeviceAddress`` values.
+
+    Depending on the winsdk/WinRT projection the property is a plain string,
+    a number, or an opaque boxed ``Object``. Opaque objects are ignored here
+    and the caller falls back to the MAC embedded in ``DeviceInformation.id``.
+    """
+
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        if not value:
+            return ""
+        return normalize_mac(f"{value & 0xFFFFFFFFFFFF:012X}")
+    if isinstance(value, str):
+        matches = _MAC_TOKEN_RE.findall(value)
+        if matches:
+            try:
+                return normalize_mac(matches[-1])
+            except ValueError:
+                pass
+        tail = _MAC_TAIL_12HEX_RE.search(value.strip())
+        if tail:
+            try:
+                return normalize_mac(tail.group(1))
+            except ValueError:
+                pass
+        return ""
+    for attribute in ("string", "value", "String", "Value"):
+        try:
+            candidate = getattr(value, attribute)
+        except Exception:
+            continue
+        if candidate is None or candidate is value:
+            continue
+        if callable(candidate):
+            try:
+                candidate = candidate()
+            except Exception:
+                continue
+        if isinstance(candidate, (str, int)):
+            extracted = _mac_from_aep_property_value(candidate)
+            if extracted:
+                return extracted
+    return ""
+
+
+def _extract_aep_mac(info: Any) -> str:
+    """Read the real MAC from AEP properties or the AEP id as fallback."""
+
+    properties = getattr(info, "properties", None)
+    if properties is not None:
+        raw_value: Any = None
+        try:
+            getter = getattr(properties, "get", None)
+            raw_value = getter(_AEP_DEVICE_ADDRESS_PROPERTY) if callable(getter) else None
+        except Exception:
+            raw_value = None
+        if raw_value is None:
+            try:
+                raw_value = properties[_AEP_DEVICE_ADDRESS_PROPERTY]
+            except Exception:
+                raw_value = None
+        mac = _mac_from_aep_property_value(raw_value)
+        if mac:
+            return mac
+    return _extract_mac_from_aep_id(str(getattr(info, "id", "") or ""))
 
 
 def _parse_watcher_info(info: Any) -> tuple[str, str, bool] | None:
@@ -476,6 +589,107 @@ def match_device_identity(
             if _match_key(target) == candidate_key:
                 return "name", target
     return None
+
+
+def _brands_for_key(key: str) -> set[str]:
+    return {
+        brand
+        for brand, markers in _BRAND_KEYS.items()
+        if any(marker in key for marker in markers)
+    }
+
+
+def match_aep_device_identity(
+    profile: ControllerProfile,
+    *,
+    name: str = "",
+    mac: str = "",
+) -> tuple[str, str] | None:
+    """Flexible Classic AEP match: saved MAC, contained name, or Pro Controller.
+
+    AEP names can carry suffixes such as ``(Bluetooth)`` and Windows often
+    reports ``Pro Controller`` while the saved alias is ``Switch Pro``. The
+    candidate name is compared case/punctuation-insensitively as a substring
+    of the saved names (and vice versa), rejecting conflicting Xbox /
+    PlayStation / Nintendo brands. ``Pro Controller`` is accepted as a virtual
+    match for Switch Pro and hybrid profiles.
+    """
+
+    if mac:
+        try:
+            if normalize_mac(mac) == profile.mac:
+                return "mac", profile.mac
+        except ValueError:
+            pass
+    candidate_key = _match_key(name)
+    if not candidate_key:
+        return None
+    candidate_brands = _brands_for_key(candidate_key)
+    for target in profile_match_names(profile):
+        target_key = _match_key(target)
+        if not target_key:
+            continue
+        target_brands = _brands_for_key(target_key)
+        if candidate_brands and not (candidate_brands & target_brands):
+            continue
+        if (
+            candidate_key == target_key
+            or (len(target_key) >= 4 and target_key in candidate_key)
+            or (len(candidate_key) >= 4 and candidate_key in target_key)
+        ):
+            return "name", target
+    if "procontroller" in candidate_key and profile.device_type in {
+        DeviceType.SWITCH_PRO,
+        DeviceType.HYBRID,
+    }:
+        return "name", "Pro Controller"
+    return None
+
+
+def _candidate_from_aep_info(
+    profile: ControllerProfile,
+    info: Any,
+    transport: str = _SCAN_CLASSIC,
+) -> PairingCandidate | None:
+    """Build a Classic candidate from an active AEP ``DeviceInformation``."""
+
+    raw_name = str(getattr(info, "name", "") or "")
+    name = clean_device_name(raw_name, default="")
+    mac = _extract_aep_mac(info)
+    match = match_aep_device_identity(profile, name=raw_name, mac=mac)
+    if match is None:
+        return None
+    paired = False
+    pairing = getattr(info, "pairing", None)
+    if pairing is not None:
+        try:
+            paired = bool(pairing.is_paired)
+        except Exception:
+            paired = False
+    return PairingCandidate(
+        name=name or profile.alias,
+        mac=mac,
+        transport=transport,
+        matched_by=match[0],
+        matched_value=match[1],
+        device_info=info,
+        paired=paired,
+    )
+
+
+def _create_aep_watcher(aqs_filter: str, properties: Sequence[str], kind: Any) -> Any:
+    """Create an AEP watcher across winsdk binding variants."""
+
+    if DeviceInformation is None:
+        return None
+    long_name = getattr(
+        DeviceInformation,
+        "create_watcher_aqs_filter_and_additional_properties_and_kind",
+        None,
+    )
+    if callable(long_name):
+        return long_name(aqs_filter, list(properties), kind)
+    return DeviceInformation.create_watcher(aqs_filter, list(properties), kind)
 
 
 def _candidate_from_watcher_info(
@@ -564,6 +778,8 @@ class BluetoothManager:
         search_timeout: float = 14.0,
         unpair_timeout: float = 6.0,
         pair_retry_delay: float = 0.35,
+        inquiry_fallback_delay: float = _DEFAULT_INQUIRY_FALLBACK_DELAY,
+        inquiry_timeout_multiplier: int = _DEFAULT_INQUIRY_TIMEOUT_MULTIPLIER,
     ) -> None:
         self._lookup_timeout = max(0.1, float(lookup_timeout))
         self._classic_timeout = max(0.1, float(classic_timeout))
@@ -571,6 +787,8 @@ class BluetoothManager:
         self._search_timeout = max(0.05, float(search_timeout))
         self._unpair_timeout = max(0.1, float(unpair_timeout))
         self._pair_retry_delay = max(0.0, float(pair_retry_delay))
+        self._inquiry_fallback_delay = max(0.0, float(inquiry_fallback_delay))
+        self._inquiry_timeout_multiplier = max(1, min(48, int(inquiry_timeout_multiplier)))
         self._op_lock = threading.Lock()
 
     # ------------------------------------------------------------------ listing
@@ -695,44 +913,77 @@ class BluetoothManager:
             await scanner.stop()
 
     async def _scan_classic(self, duration: float, add_candidate: Callable[..., None]) -> None:
+        """Discover Classic BR/EDR devices with the active AEP inquiry watcher."""
+
         _require_winsdk()
-        assert BluetoothDevice is not None
-        assert DeviceInformation is not None
         assert DeviceInformationKind is not None
-        selector = BluetoothDevice.get_device_selector_from_pairing_state(False)
-        properties = [
-            "System.Devices.Aep.DeviceAddress",
-            "System.Devices.Aep.SignalStrength",
-            "System.Devices.Aep.IsPaired",
-        ]
-        watcher = DeviceInformation.create_watcher(
-            selector, properties, DeviceInformationKind.ASSOCIATION_ENDPOINT
+        watcher = _create_aep_watcher(
+            _CLASSIC_AEP_AQS,
+            _CLASSIC_AEP_PROPERTIES,
+            DeviceInformationKind.ASSOCIATION_ENDPOINT,
         )
         if watcher is None:
-            raise BluetoothManagerError("Windows no pudo crear el observador de descubrimiento Classic.")
+            raise BluetoothManagerError(
+                "Windows no pudo crear el observador AEP de descubrimiento Classic."
+            )
 
         def on_added(_watcher: Any, info: Any) -> None:
             try:
-                parsed = _parse_watcher_info(info)
-                if parsed is None:
+                name = clean_device_name(str(getattr(info, "name", "") or ""), default="")
+                mac = _extract_aep_mac(info)
+                if not name or not mac:
                     return
-                name, mac, paired = parsed
+                paired = False
+                pairing = getattr(info, "pairing", None)
+                if pairing is not None:
+                    try:
+                        paired = bool(pairing.is_paired)
+                    except Exception:
+                        paired = False
                 add_candidate(name, mac, _SCAN_CLASSIC, paired=paired)
             except Exception:  # pragma: no cover - watcher events are best effort
-                logger.debug("Evento Classic ignorado por formato inesperado", exc_info=True)
+                logger.debug("Evento AEP Classic ignorado por formato inesperado", exc_info=True)
 
         handlers = [on_added]
-        watcher.add_added(on_added)
+        fallback_task: asyncio.Task[Any] | None = None
         try:
+            watcher.add_added(on_added)
             watcher.start()
+            if self._inquiry_fallback_delay < max(0.0, duration - 0.5):
+                fallback_task = asyncio.create_task(
+                    self._scan_classic_inquiry_fallback(duration, add_candidate)
+                )
             await asyncio.sleep(duration)
         finally:
+            if fallback_task is not None:
+                fallback_task.cancel()
+                await asyncio.gather(fallback_task, return_exceptions=True)
             try:
                 watcher.stop()
             except Exception:
                 pass
             await asyncio.sleep(0.15)
         _ = handlers  # keep callback references alive until the watcher stops
+
+    async def _scan_classic_inquiry_fallback(
+        self,
+        duration: float,
+        add_candidate: Callable[..., None],
+    ) -> None:
+        await asyncio.sleep(self._inquiry_fallback_delay)
+        if self._inquiry_fallback_delay >= max(0.0, duration - 0.5):
+            return
+        try:
+            devices = await asyncio.to_thread(
+                pnp_cleaner.inquiry_classic_devices,
+                timeout_multiplier=self._inquiry_timeout_multiplier,
+            )
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            logger.warning("Fallback de inquiry Win32 para registro falló: %s", exc)
+            return
+        for device in devices:
+            if device.name and device.mac:
+                add_candidate(device.name, device.mac, _SCAN_CLASSIC, paired=device.remembered)
 
     # ---------------------------------------------------------------- pairing
     async def reconnect(
@@ -879,6 +1130,11 @@ class BluetoothManager:
         detail_lines = [
             f"{_attempt_label(attempt)}: {attempt.message}"
             + (f" ({attempt.detail})" if attempt.detail else "")
+            + (
+                f" — mando «{attempt.candidate_name}», MAC real {attempt.candidate_mac or 'desconocida'}"
+                if (attempt.candidate_mac or attempt.candidate_name)
+                else ""
+            )
             for attempt in failures
         ]
         detail = "\n".join(detail_lines) + warning_suffix
@@ -903,8 +1159,11 @@ class BluetoothManager:
         alias = profile.alias
         label = _label_for(attempt.transport)
         match_text = attempt.match_description or "MAC"
+        found_name = attempt.candidate_name or alias
+        real_mac = attempt.candidate_mac or "desconocida"
         detail = (
-            f"{cleanup_summary} «{alias}» encontrado por {match_text} vía {label} y conectado. "
+            f"{cleanup_summary} «{alias}» encontrado por {match_text} vía {label} y conectado "
+            f"(nombre «{found_name}», MAC real {real_mac}). "
             f"{attempt.message}"
             + (f" {attempt.detail}" if attempt.detail else "")
             + warning_suffix
@@ -914,7 +1173,10 @@ class BluetoothManager:
         return ReconnectOutcome(
             True,
             ConnectionState.CONNECTED,
-            f"«{alias}» conectado por {label} (encontrado por {match_text}{status_note}).",
+            (
+                f"«{alias}» conectado por {label} (encontrado por {match_text}; "
+                f"MAC real {real_mac}{status_note})."
+            ),
             detail=detail,
             method=attempt.transport,
             removed_nodes=cache.removed_count,
@@ -981,14 +1243,14 @@ class BluetoothManager:
 
         label = _label_for(candidate.transport)
         match_text = candidate.match_description
-        mac_suffix = f" ({candidate.mac})" if candidate.mac else ""
+        real_mac = candidate.mac or "desconocida"
         _notify(
             on_progress,
             ConnectionState.PAIRING,
             "Emparejando...",
             (
-                f"Mando encontrado por {match_text} vía {label}{mac_suffix}. "
-                f"Solicitando Custom Pairing (CONFIRM_ONLY) {label} a Windows…"
+                f"Mando encontrado: «{candidate.name}» (MAC real {real_mac}) — encontrado por "
+                f"{match_text} vía {label}. Solicitando Custom Pairing (CONFIRM_ONLY) {label} a Windows…"
             ),
         )
         attempt = await self._pair_candidate(profile, candidate)
@@ -1074,70 +1336,209 @@ class BluetoothManager:
         profile: ControllerProfile,
         offer: Callable[[PairingCandidate], None],
     ) -> None:
-        """Listen to Classic AEP watchers (unpaired inquiry + paired cache)."""
+        """Active Classic AEP watcher + Win32 inquiry fallback.
+
+        ``DeviceInformation.create_watcher`` over the Classic BR/EDR protocol
+        AQS (``DeviceInformationKind.ASSOCIATION_ENDPOINT``) is the same query
+        Windows Settings uses to populate "Add a device". If no match arrives
+        within ``inquiry_fallback_delay`` (6 s), a real Win32
+        ``BluetoothFindFirstDevice(fIssueInquiry=True)`` runs in a worker thread.
+        """
 
         _require_winsdk()
-        assert BluetoothDevice is not None
         assert DeviceInformation is not None
         assert DeviceInformationKind is not None
+        watcher = _create_aep_watcher(
+            _CLASSIC_AEP_AQS,
+            _CLASSIC_AEP_PROPERTIES,
+            DeviceInformationKind.ASSOCIATION_ENDPOINT,
+        )
+        if watcher is None:
+            raise BluetoothManagerError(
+                "Windows no pudo crear el watcher AEP de Bluetooth Classic (BR/EDR)."
+            )
 
-        selectors: list[str] = []
-        for selector in (
-            BluetoothDevice.get_device_selector_from_pairing_state(False),
-            BluetoothDevice.get_device_selector(),
-        ):
-            if selector and selector not in selectors:
-                selectors.append(selector)
-        properties = [
-            "System.Devices.Aep.DeviceAddress",
-            "System.Devices.Aep.SignalStrength",
-            "System.Devices.Aep.IsPaired",
-        ]
+        known_infos: dict[str, Any] = {}
 
-        def on_added(_watcher: Any, info: Any) -> None:
+        def inspect(info: Any) -> None:
             try:
-                candidate = _candidate_from_watcher_info(profile, info, _SCAN_CLASSIC)
+                mac = _extract_aep_mac(info)
+                if mac:
+                    known_infos[mac] = info
+                candidate = _candidate_from_aep_info(profile, info, _SCAN_CLASSIC)
                 if candidate is not None:
                     offer(candidate)
             except Exception:  # pragma: no cover - watcher events are best effort
-                logger.debug("Evento Classic ignorado por formato inesperado", exc_info=True)
+                logger.debug("Evento AEP Classic ignorado por formato inesperado", exc_info=True)
 
-        watchers: list[Any] = []
-        callbacks: list[Any] = [on_added]
-        errors: list[str] = []
+        def on_added(_watcher: Any, info: Any) -> None:
+            inspect(info)
+
+        def on_updated(_watcher: Any, update: Any) -> None:
+            try:
+                mac = _extract_mac_from_aep_id(str(getattr(update, "id", "") or ""))
+                info = known_infos.get(mac)
+                if info is not None:
+                    inspect(info)
+            except Exception:  # pragma: no cover - watcher events are best effort
+                logger.debug("Actualización AEP Classic ignorada", exc_info=True)
+
+        callbacks: list[Any] = [on_added, on_updated, inspect]
+        fallback_task: asyncio.Task[Any] | None = None
         try:
-            for selector in selectors:
-                watcher: Any = None
-                try:
-                    watcher = DeviceInformation.create_watcher(
-                        selector, properties, DeviceInformationKind.ASSOCIATION_ENDPOINT
-                    )
-                    if watcher is None:
-                        continue
-                    watcher.add_added(on_added)
-                    watcher.start()
-                    watchers.append(watcher)
-                except Exception as exc:
-                    errors.append(f"{type(exc).__name__}: {exc}")
-                    logger.debug("No se pudo iniciar un watcher Classic: %s", exc)
-                    if watcher is not None:
-                        try:
-                            watcher.stop()
-                        except Exception:
-                            pass
-            if not watchers:
-                suffix = f": {errors[0]}" if errors else "."
-                raise BluetoothManagerError(
-                    f"No se pudo iniciar el observador Classic de Windows{suffix}"
-                )
+            watcher.add_added(on_added)
+            watcher.add_updated(on_updated)
+            watcher.start()
+            fallback_task = asyncio.create_task(self._classic_inquiry_fallback(profile, offer))
             await asyncio.Event().wait()
         finally:
-            for watcher in watchers:
-                try:
-                    watcher.stop()
-                except Exception:
-                    pass
+            if fallback_task is not None:
+                fallback_task.cancel()
+                await asyncio.gather(fallback_task, return_exceptions=True)
+            try:
+                watcher.stop()
+            except Exception:
+                pass
             _ = callbacks
+
+    async def _classic_inquiry_fallback(
+        self,
+        profile: ControllerProfile,
+        offer: Callable[[PairingCandidate], None],
+    ) -> None:
+        """Run a real Win32 BR/EDR inquiry after the AEP grace period."""
+
+        await asyncio.sleep(self._inquiry_fallback_delay)
+        logger.info(
+            "AEP Classic sin coincidencias tras %.1f s; ejecutando inquiry Win32 activa "
+            "(timeout_multiplier=%d, ~%.1f s)…",
+            self._inquiry_fallback_delay,
+            self._inquiry_timeout_multiplier,
+            self._inquiry_timeout_multiplier * 1.28,
+        )
+        try:
+            devices = await asyncio.to_thread(
+                pnp_cleaner.inquiry_classic_devices,
+                timeout_multiplier=self._inquiry_timeout_multiplier,
+            )
+        except Exception as exc:  # pragma: no cover - defensive boundary
+            logger.warning("Fallback de inquiry Win32 falló: %s", exc)
+            return
+        for device in devices:
+            try:
+                candidate = await self._candidate_from_inquiry_device(profile, device)
+            except Exception:
+                logger.debug("Dispositivo de inquiry Win32 ignorado", exc_info=True)
+                continue
+            if candidate is not None:
+                logger.info(
+                    "Inquiry Win32 encontró al mando: %r (MAC real %s, coincidencia por %s).",
+                    candidate.name,
+                    candidate.mac or "desconocida",
+                    candidate.match_description,
+                )
+                offer(candidate)
+                return
+
+    async def _candidate_from_inquiry_device(
+        self,
+        profile: ControllerProfile,
+        device: Any,
+    ) -> PairingCandidate | None:
+        raw_name = str(getattr(device, "name", "") or "")
+        raw_mac = str(getattr(device, "mac", "") or "")
+        match = match_aep_device_identity(profile, name=raw_name, mac=raw_mac)
+        if match is None:
+            return None
+        mac = ""
+        if raw_mac:
+            try:
+                mac = normalize_mac(raw_mac)
+            except ValueError:
+                mac = ""
+        aep_id = await self._classic_aep_id_for(mac) if mac else ""
+        return PairingCandidate(
+            name=clean_device_name(raw_name, default=profile.alias),
+            mac=mac,
+            transport=_SCAN_CLASSIC,
+            matched_by=match[0],
+            matched_value=match[1],
+            device_info=None,
+            aep_id=aep_id,
+        )
+
+    async def _classic_aep_id_for(self, mac: str) -> str:
+        """Build the AEP endpoint id ``Bluetooth#Bluetooth<radio>-<device>``."""
+
+        if BluetoothAdapter is None or not mac:
+            return ""
+        try:
+            adapter = await asyncio.wait_for(
+                BluetoothAdapter.get_default_async(),
+                timeout=min(self._lookup_timeout, 2.0),
+            )
+        except Exception as exc:
+            logger.debug("No se pudo leer el adaptador Bluetooth local: %s", exc)
+            return ""
+        if adapter is None:
+            return ""
+        try:
+            local_address = int(adapter.bluetooth_address)
+        except Exception:
+            return ""
+        if not local_address:
+            return ""
+        local_mac = ":".join(
+            f"{(local_address >> shift) & 0xFF:02X}" for shift in (40, 32, 24, 16, 8, 0)
+        ).lower()
+        try:
+            device_mac = normalize_mac(mac).lower()
+        except ValueError:
+            return ""
+        return f"Bluetooth#Bluetooth{local_mac}-{device_mac}"
+
+    async def _open_classic_device_info(
+        self,
+        candidate: PairingCandidate,
+    ) -> tuple[Any, Any]:
+        """Resolve a live AEP ``DeviceInformation`` for a Win32-inquiry match."""
+
+        assert DeviceInformation is not None
+        aep_id = candidate.aep_id
+        if not aep_id and candidate.mac:
+            aep_id = await self._classic_aep_id_for(candidate.mac)
+        fallback_info: Any = None
+        if aep_id:
+            try:
+                info = await asyncio.wait_for(
+                    DeviceInformation.create_from_id_async(aep_id),
+                    timeout=self._lookup_timeout,
+                )
+            except Exception as exc:
+                logger.debug("create_from_id_async(%s) falló: %s", aep_id, exc)
+                info = None
+            if info is not None:
+                pairing = getattr(info, "pairing", None)
+                if pairing is not None and getattr(pairing, "custom", None) is not None:
+                    return info, None
+                fallback_info = info
+        if candidate.mac and BluetoothDevice is not None:
+            try:
+                device = await asyncio.wait_for(
+                    BluetoothDevice.from_bluetooth_address_async(mac_to_int(candidate.mac)),
+                    timeout=self._lookup_timeout,
+                )
+            except Exception as exc:
+                logger.debug("from_bluetooth_address_async falló tras inquiry: %s", exc)
+                device = None
+            if device is not None:
+                info = getattr(device, "device_information", None)
+                if info is not None:
+                    return info, device
+                _safe_close(device)
+        if fallback_info is not None:
+            return fallback_info, None
+        return None, None
 
     async def _ble_live_scan(
         self,
@@ -1184,8 +1585,25 @@ class BluetoothManager:
         }
         device_info = candidate.device_info
         ble_device: Any = None
+        resolved_owner: Any = candidate.owner_object
         try:
-            if device_info is None:
+            if device_info is None and candidate.transport == _SCAN_CLASSIC:
+                device_info, opened_owner = await self._open_classic_device_info(candidate)
+                if opened_owner is not None:
+                    resolved_owner = opened_owner
+                if device_info is None:
+                    return PairAttemptResult(
+                        False,
+                        (
+                            f"Se detectó «{candidate.name}» por {candidate.match_description} vía Classic HID "
+                            f"(MAC real {candidate.mac or 'desconocida'}), pero Windows no pudo abrir su "
+                            "DeviceInformation para emparejar. Mantenlo en modo pairing y reintenta."
+                        ),
+                        detail="create_from_id_async / BluetoothDevice.from_bluetooth_address_async devolvieron None.",
+                        code="classic_open_failed",
+                        **base_fields,
+                    )
+            elif device_info is None:
                 if candidate.transport != _SCAN_BLE or not candidate.mac:
                     return PairAttemptResult(
                         False,
@@ -1306,6 +1724,8 @@ class BluetoothManager:
             )
         finally:
             _safe_close(ble_device)
+            if resolved_owner is not ble_device:
+                _safe_close(resolved_owner)
 
     async def _open_ble_device(self, mac: str) -> Any:
         """Open the live BLE device using the address just seen by BleakScanner."""

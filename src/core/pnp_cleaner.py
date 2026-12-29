@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from src.core.elevation import is_admin
-from src.core.models import normalize_mac
+from src.core.models import clean_device_name, normalize_mac
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +70,63 @@ class BLUETOOTH_ADDRESS(ctypes.Structure):
     """
 
     _fields_ = [("ullLong", ctypes.c_ulonglong)]
+
+
+class SYSTEMTIME(ctypes.Structure):
+    """Win32 ``SYSTEMTIME`` used inside ``BLUETOOTH_DEVICE_INFO``."""
+
+    _fields_ = [
+        ("wYear", ctypes.c_ushort),
+        ("wMonth", ctypes.c_ushort),
+        ("wDayOfWeek", ctypes.c_ushort),
+        ("wDay", ctypes.c_ushort),
+        ("wHour", ctypes.c_ushort),
+        ("wMinute", ctypes.c_ushort),
+        ("wSecond", ctypes.c_ushort),
+        ("wMilliseconds", ctypes.c_ushort),
+    ]
+
+
+class BLUETOOTH_DEVICE_SEARCH_PARAMS(ctypes.Structure):
+    """Win32 ``BLUETOOTH_DEVICE_SEARCH_PARAMS`` (inquiry enabled)."""
+
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("fReturnAuthenticated", ctypes.c_int),
+        ("fReturnRemembered", ctypes.c_int),
+        ("fReturnUnknown", ctypes.c_int),
+        ("fReturnConnected", ctypes.c_int),
+        ("fIssueInquiry", ctypes.c_int),
+        ("cTimeoutMultiplier", ctypes.c_ubyte),
+        ("hRadio", ctypes.c_void_p),
+    ]
+
+
+class BLUETOOTH_DEVICE_INFO(ctypes.Structure):
+    """Win32 ``BLUETOOTH_DEVICE_INFO`` returned by ``BluetoothFindFirstDevice``."""
+
+    _fields_ = [
+        ("dwSize", ctypes.c_ulong),
+        ("Address", BLUETOOTH_ADDRESS),
+        ("ulClassofDevice", ctypes.c_ulong),
+        ("fConnected", ctypes.c_int),
+        ("fRemembered", ctypes.c_int),
+        ("fAuthenticated", ctypes.c_int),
+        ("stLastSeen", SYSTEMTIME),
+        ("stLastUsed", SYSTEMTIME),
+        ("szName", ctypes.c_wchar * 248),
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ClassicInquiryDevice:
+    """One device returned by the active Win32 Classic inquiry."""
+
+    name: str
+    mac: str
+    remembered: bool = False
+    authenticated: bool = False
+    connected: bool = False
 
 
 _bthprops_library: Any = None
@@ -167,6 +224,107 @@ def remove_bluetooth_device_win32(
 
 class PnpCleanerError(RuntimeError):
     """Raised when Windows PnP/PowerShell cannot be queried or executed."""
+
+
+def mac_from_ull(value: int) -> str:
+    """Format a 48-bit ``BLUETOOTH_ADDRESS.ullLong`` as ``AA:BB:CC:DD:EE:FF``."""
+
+    number = int(value) & 0xFFFFFFFFFFFF
+    return ":".join(f"{(number >> shift) & 0xFF:02X}" for shift in (40, 32, 24, 16, 8, 0))
+
+
+def _inquiry_functions(library: Any) -> tuple[Any, Any, Any]:
+    """Resolve and type the ``BluetoothFind*Device`` entry points."""
+
+    find_first = library.BluetoothFindFirstDevice
+    find_next = library.BluetoothFindNextDevice
+    find_close = library.BluetoothFindDeviceClose
+    find_first.argtypes = [
+        ctypes.POINTER(BLUETOOTH_DEVICE_SEARCH_PARAMS),
+        ctypes.POINTER(BLUETOOTH_DEVICE_INFO),
+    ]
+    find_first.restype = ctypes.c_void_p
+    find_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(BLUETOOTH_DEVICE_INFO)]
+    find_next.restype = ctypes.c_int
+    find_close.argtypes = [ctypes.c_void_p]
+    find_close.restype = ctypes.c_int
+    return find_first, find_next, find_close
+
+
+def inquiry_classic_devices(*, timeout_multiplier: int = 4) -> list[ClassicInquiryDevice]:
+    """Run a real Classic BR/EDR inquiry with Win32 ``BluetoothFindFirstDevice``.
+
+    This is the safety fallback when the AEP watcher does not surface a new
+    unpaired controller: ``fIssueInquiry=True`` forces the antenna inquiry for
+    ``cTimeoutMultiplier * 1.28`` seconds (default 4 → ~5.1 s) across local
+    radios (``hRadio=NULL``). Returns remembered, authenticated and newly
+    discovered devices; errors are logged and yield an empty list.
+    """
+
+    multiplier = max(1, min(48, int(timeout_multiplier)))
+    if os.name != "nt":
+        logger.debug("BluetoothFindFirstDevice solo está disponible en Windows.")
+        return []
+    try:
+        library = _load_bthprops_library()
+        find_first, find_next, find_close = _inquiry_functions(library)
+    except (PnpCleanerError, AttributeError) as exc:
+        logger.warning("No se pudo iniciar la inquiry Classic Win32: %s", exc)
+        return []
+
+    search = BLUETOOTH_DEVICE_SEARCH_PARAMS()
+    search.dwSize = ctypes.sizeof(search)
+    search.fReturnAuthenticated = 1
+    search.fReturnRemembered = 1
+    search.fReturnUnknown = 1
+    search.fReturnConnected = 1
+    search.fIssueInquiry = 1
+    search.cTimeoutMultiplier = multiplier
+    search.hRadio = None
+
+    info = BLUETOOTH_DEVICE_INFO()
+    info.dwSize = ctypes.sizeof(info)
+    logger.info(
+        "Iniciando inquiry Classic Win32 activa (timeout_multiplier=%d, ~%.1f s)…",
+        multiplier,
+        multiplier * 1.28,
+    )
+    handle = find_first(ctypes.byref(search), ctypes.byref(info))
+    if not handle:
+        logger.info(
+            "BluetoothFindFirstDevice finalizó sin dispositivos (GetLastError=%s).",
+            ctypes.get_last_error(),
+        )
+        return []
+
+    devices: list[ClassicInquiryDevice] = []
+    seen: set[str] = set()
+    try:
+        while True:
+            mac = mac_from_ull(int(info.Address.ullLong))
+            name = clean_device_name(str(info.szName), default="")
+            if mac not in seen:
+                seen.add(mac)
+                devices.append(
+                    ClassicInquiryDevice(
+                        name=name,
+                        mac=mac,
+                        remembered=bool(info.fRemembered),
+                        authenticated=bool(info.fAuthenticated),
+                        connected=bool(info.fConnected),
+                    )
+                )
+            if len(devices) >= 128:
+                break
+            if not find_next(handle, ctypes.byref(info)):
+                break
+    finally:
+        try:
+            find_close(handle)
+        except Exception:  # pragma: no cover - best effort close
+            pass
+    logger.info("Inquiry Classic Win32 finalizada: %d dispositivo(s).", len(devices))
+    return devices
 
 
 @dataclass(slots=True)
