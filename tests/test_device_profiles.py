@@ -36,7 +36,11 @@ ROOT = Path(__file__).resolve().parent.parent
         ("Wireless Controller", "2E5A", "0001", "ble", DeviceType.PS4_CLONE),
         ("Wireless Controller", None, None, "ble", DeviceType.PS4_CLONE),
         ("PS4 Wireless Controller", "1234", "0002", "classic", DeviceType.PS4_CLONE),
-        # Hybrid / Temu / Xbox-Switch / BLE pads.
+        # Hybrid / Temu / WindSeeker / Xbox-Switch / BLE pads.
+        ("WindSeeker II", None, None, "classic", DeviceType.HYBRID),
+        ("WindSeeker II", "2E5A", "0001", "classic", DeviceType.HYBRID),
+        ("WindSeeker", "1A2B", "3C4D", "ble", DeviceType.HYBRID),
+        ("Gamepad", None, None, "classic", DeviceType.HYBRID),
         ("Gamepad Pro", None, None, None, DeviceType.HYBRID),
         ("Temu Pro", None, None, None, DeviceType.HYBRID),
         ("8BitDo Ultimate", None, None, "classic", DeviceType.HYBRID),
@@ -48,8 +52,8 @@ ROOT = Path(__file__).resolve().parent.parent
         ("Xbox Wireless Controller", None, None, "ble", DeviceType.XBOX),
         ("Xbox One Controller", None, None, "classic", DeviceType.XBOX),
         # Generic or unrelated Bluetooth devices.
-        ("Gamepad", "2E5A", "0001", "classic", DeviceType.PS4_CLONE),
-        ("Gamepad", None, None, "classic", DeviceType.HYBRID),
+        ("Gamepad", "2E5A", "0001", "classic", DeviceType.HYBRID),
+        ("PC Gamepad", "2E5A", "0001", "classic", DeviceType.HYBRID),
         ("Cubitt Headphones Lite", "05D6", "000A", "classic", DeviceType.GENERIC),
         ("KM-A1520B", None, None, "classic", DeviceType.GENERIC),
         ("", None, None, None, DeviceType.GENERIC),

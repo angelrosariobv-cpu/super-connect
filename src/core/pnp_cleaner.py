@@ -1,12 +1,15 @@
-"""Bluetooth cache cleanup for Windows: native WinRT unpair + ghost PnP nodes.
+"""Bluetooth cache cleanup for Windows: Win32 root removal + unpair + PnP nodes.
 
-The cleanup is two-staged so Windows cannot resurrect a removed device:
+The cleanup is three-staged so Windows cannot resurrect a removed device:
 
-1. ``unpair_device()`` finds the device through ``BluetoothDevice`` (Classic)
+1. ``remove_bluetooth_device_win32()`` calls ``BluetoothRemoveDevice`` from
+   ``bthprops.cpl`` with the controller's ``BLUETOOTH_ADDRESS``. This removes
+   the pairing at the root (link key / remembered device in the Bluetooth
+   registry cache), which ``unpair_async()`` + ``pnputil`` alone did not do.
+2. ``unpair_device()`` finds the device through ``BluetoothDevice`` (Classic)
    and/or ``BluetoothLEDevice`` (BLE) by address and calls WinRT
-   ``pairing.unpair_async()``. This removes the link key from the Bluetooth
-   service cache while the process is elevated.
-2. ``remove_device()`` removes any residual ``BTHENUM``/``BTHLE``/
+   ``pairing.unpair_async()`` for any transport-level state still present.
+3. ``remove_device()`` removes any residual ``BTHENUM``/``BTHLE``/
    ``BTHLEDevice`` PnP node whose instance ID contains the controller's
    12-hex-digit address using ``pnputil /remove-device``.
 
@@ -19,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import json
 import logging
 import os
@@ -51,6 +55,114 @@ _UNPAIR_CLASSIC = "classic"
 _UNPAIR_BLE = "ble"
 _UNPAIR_LABELS = {_UNPAIR_CLASSIC: "Classic HID", _UNPAIR_BLE: "BLE"}
 _UNPAIR_FAILED_STATUSES = frozenset({"FAILED", "ACCESS_DENIED", "OPERATION_ALREADY_IN_PROGRESS"})
+_WIN32_ERROR_SUCCESS = 0
+_WIN32_ERROR_NOT_FOUND = 1168
+_BTHPROPS_LIBRARY_NAMES = ("bthprops.cpl", "bluetoothapis.dll")
+
+
+class BLUETOOTH_ADDRESS(ctypes.Structure):
+    """Win32 ``BLUETOOTH_ADDRESS`` (``BTH_ADDR ullLong``, little-endian bytes).
+
+    The native type is a union of ``ULONGLONG ullLong`` and ``BYTE rgBytes[6]``;
+    an 8-byte ``c_ulonglong`` structure has the same ABI. ``ullLong`` stores the
+    48-bit address as ``0xAABBCCDDEEFF`` for ``AA:BB:CC:DD:EE:FF`` (verified
+    against ``BluetoothFindFirstDevice`` / WinRT ``bluetooth_address``).
+    """
+
+    _fields_ = [("ullLong", ctypes.c_ulonglong)]
+
+
+_bthprops_library: Any = None
+_bthprops_load_error: str | None = None
+
+
+def _load_bthprops_library() -> Any:
+    """Load ``bthprops.cpl`` (fallback ``bluetoothapis.dll``) once per process."""
+
+    global _bthprops_library, _bthprops_load_error
+    if os.name != "nt":
+        _bthprops_load_error = "BluetoothRemoveDevice solo existe en Windows."
+        raise PnpCleanerError(_bthprops_load_error)
+    if _bthprops_library is not None:
+        return _bthprops_library
+    errors: list[str] = []
+    for library_name in _BTHPROPS_LIBRARY_NAMES:
+        try:
+            library = ctypes.WinDLL(library_name, use_last_error=True)
+            remove_fn = library.BluetoothRemoveDevice
+            remove_fn.argtypes = [ctypes.POINTER(BLUETOOTH_ADDRESS)]
+            remove_fn.restype = ctypes.c_ulong
+        except (OSError, AttributeError) as exc:
+            errors.append(f"{library_name}: {exc}")
+            continue
+        _bthprops_library = library
+        _bthprops_load_error = None
+        return library
+    _bthprops_load_error = " / ".join(errors) or "bthprops.cpl no disponible."
+    raise PnpCleanerError(f"No se pudo cargar BluetoothRemoveDevice: {_bthprops_load_error}")
+
+
+def _call_bluetooth_remove_device(mac_int: int) -> tuple[int, str | None]:
+    """Call Win32 ``BluetoothRemoveDevice`` and return ``(return_code, error)``."""
+
+    try:
+        library = _load_bthprops_library()
+    except PnpCleanerError as exc:
+        return -1, str(exc)
+    address = BLUETOOTH_ADDRESS()
+    address.ullLong = int(mac_int)
+    try:
+        return_code = int(library.BluetoothRemoveDevice(ctypes.byref(address)))
+    except Exception as exc:  # ctypes call failure must not crash the reconnect
+        return -1, f"{type(exc).__name__}: {exc}"
+    return return_code, None
+
+
+def remove_bluetooth_device_win32(
+    mac_address: str,
+    *,
+    code_out: list[int] | None = None,
+) -> bool:
+    """Remove the Bluetooth pairing at the root with ``bthprops.cpl``.
+
+    Calls ``BluetoothRemoveDevice(BLUETOOTH_ADDRESS.ullLong = mac_int)`` from
+    ``bthprops.cpl``. Returns ``True`` when the Windows return code is ``0``
+    (``ERROR_SUCCESS``, removed from the registry) or ``1168``
+    (``ERROR_NOT_FOUND``, already absent). Other return codes are logged with
+    their exact value and return ``False``.
+
+    ``code_out`` is an optional list that receives the raw Win32 return code so
+    the caller can surface it in the UI activity log.
+    """
+
+    normalized = normalize_mac(mac_address)
+    mac_int = int(normalized.replace(":", ""), 16)
+    return_code, error = _call_bluetooth_remove_device(mac_int)
+    if code_out is not None:
+        code_out.append(return_code)
+    if error is not None:
+        logger.warning(
+            "BluetoothRemoveDevice no disponible para %s: %s", normalized, error
+        )
+        return False
+    if return_code == _WIN32_ERROR_SUCCESS:
+        logger.info(
+            "BluetoothRemoveDevice eliminó el registro de emparejamiento de %s (código 0/ERROR_SUCCESS).",
+            normalized,
+        )
+        return True
+    if return_code == _WIN32_ERROR_NOT_FOUND:
+        logger.info(
+            "BluetoothRemoveDevice: %s ya no estaba registrado (código 1168/ERROR_NOT_FOUND).",
+            normalized,
+        )
+        return True
+    logger.warning(
+        "BluetoothRemoveDevice devolvió el código %d para %s; se continúa con la limpieza secundaria.",
+        return_code,
+        normalized,
+    )
+    return False
 
 
 class PnpCleanerError(RuntimeError):
@@ -79,12 +191,14 @@ class UnpairResult:
 
 @dataclass(slots=True)
 class CacheCleanResult:
-    """Combined result of native unpair + residual PnP node removal."""
+    """Combined result of Win32 root removal + native unpair + PnP node removal."""
 
     mac: str
     display_name: str
     unpair: UnpairResult
     cleanup: "CleanupResult"
+    win32_removed: bool = False
+    win32_code: int | None = None
 
     @property
     def nodes_found(self) -> list["PnpNode"]:
@@ -115,9 +229,26 @@ class CacheCleanResult:
         return self.cleanup.ok
 
     def summary_message(self) -> str:
-        unpair_text = self.unpair.summary_message(self.display_name)
-        nodes_text = self.cleanup.summary_message()
-        return f"{unpair_text} {nodes_text}"
+        parts: list[str] = []
+        if self.win32_code is not None:
+            if self.win32_code == _WIN32_ERROR_SUCCESS:
+                parts.append(
+                    "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento "
+                    "(código 0)."
+                )
+            elif self.win32_code == _WIN32_ERROR_NOT_FOUND:
+                parts.append(
+                    "BluetoothRemoveDevice (Win32): el registro ya no existía "
+                    "(código 1168)."
+                )
+            else:
+                parts.append(
+                    f"BluetoothRemoveDevice (Win32) devolvió el código {self.win32_code}; "
+                    "se continuó con la limpieza secundaria."
+                )
+        parts.append(self.unpair.summary_message(self.display_name))
+        parts.append(self.cleanup.summary_message())
+        return " ".join(parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -517,14 +648,18 @@ async def clean_bluetooth_cache(
     timeout: float = 30.0,
     unpair_timeout: float = 6.0,
 ) -> CacheCleanResult:
-    """Run the full cleanup order: native ``unpair_async`` → ``pnputil``.
+    """Run the full cleanup order: Win32 ``BluetoothRemoveDevice`` → ``unpair_async`` → ``pnputil``.
 
-    The PnP query happens *after* unpairing, so only nodes that Windows has not
-    already torn down are passed to ``pnputil /remove-device``.
+    The PnP query happens *after* the root Win32 removal and WinRT unpairing,
+    so only nodes that Windows has not already torn down are passed to
+    ``pnputil /remove-device``.
     """
 
     normalized = normalize_mac(mac)
     display_name = (name or "").strip() or f"Mando {normalized}"
+    win32_codes: list[int] = []
+    win32_removed = remove_bluetooth_device_win32(normalized, code_out=win32_codes)
+    win32_code = win32_codes[0] if win32_codes else None
     unpair_result = await unpair_device(normalized, display_name, timeout=unpair_timeout)
     cleanup = await asyncio.to_thread(
         remove_device, normalized, display_name, dry_run=dry_run, timeout=timeout
@@ -534,6 +669,8 @@ async def clean_bluetooth_cache(
         display_name=display_name,
         unpair=unpair_result,
         cleanup=cleanup,
+        win32_removed=win32_removed,
+        win32_code=win32_code,
     )
 
 

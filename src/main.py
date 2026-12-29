@@ -222,9 +222,15 @@ async def _async_self_test() -> str:
 
     manager = BluetoothManager()
     devices = await manager.list_windows_paired()
+    win32_codes: list[int] = []
+    win32_ok = pnp_cleaner.remove_bluetooth_device_win32(
+        "02:00:00:00:00:99", code_out=win32_codes
+    )
     unpair = await pnp_cleaner.unpair_device("02:00:00:00:00:99", timeout=1.0)
+    win32_detail = f"ok={win32_ok}, code={win32_codes[0] if win32_codes else 'n/a'}"
     return (
         f"list_windows_paired ok ({len(devices)} dispositivos); "
+        f"BluetoothRemoveDevice no-op ({win32_detail}); "
         f"unpair_device no-op ok ({len(unpair.unpaired)} cambios, {len(unpair.errors)} avisos)"
     )
 

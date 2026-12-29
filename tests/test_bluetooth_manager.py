@@ -212,8 +212,71 @@ class FakeStatus:
         self.name = name
 
 
+class FakePairingRequestedArgs:
+    def __init__(self, pairing_kind: Any = None) -> None:
+        self.pairing_kind = pairing_kind
+        self.accept_calls = 0
+
+    def accept(self) -> None:
+        self.accept_calls += 1
+
+
+class FakeCustomPairing:
+    """Fake DeviceInformationCustomPairing for CONFIRM_ONLY pairing."""
+
+    def __init__(
+        self,
+        *,
+        status: str = "PAIRED",
+        exc: BaseException | None = None,
+        delay: float = 0.0,
+        log: list[str] | None = None,
+        on_request_exc: BaseException | None = None,
+    ) -> None:
+        self.status = status
+        self.exc = exc
+        self.delay = delay
+        self.log = log if log is not None else []
+        self.on_request_exc = on_request_exc
+        self._next_token = 1
+        self.handlers: list[tuple[int, Any]] = []
+        self.added_tokens: list[int] = []
+        self.removed_tokens: list[int] = []
+        self.pair_calls: list[Any] = []
+        self.request_args: list[FakePairingRequestedArgs] = []
+
+    def add_pairing_requested(self, handler: Any) -> int:
+        token = self._next_token
+        self._next_token += 1
+        self.handlers.append((token, handler))
+        self.added_tokens.append(token)
+        return token
+
+    def remove_pairing_requested(self, token: int) -> None:
+        self.removed_tokens.append(token)
+        self.handlers = [(item, handler) for item, handler in self.handlers if item != token]
+
+    async def pair_async(self, pairing_kinds: Any) -> Any:
+        self.pair_calls.append(pairing_kinds)
+        self.log.append("custom_pair")
+        if self.on_request_exc is not None:
+            raise self.on_request_exc
+        accepted = True
+        for _token, handler in list(self.handlers):
+            args = FakePairingRequestedArgs(pairing_kinds)
+            self.request_args.append(args)
+            handler(self, args)
+            accepted = accepted and args.accept_calls > 0
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.exc is not None:
+            raise self.exc
+        status = self.status if accepted else "REJECTED_BY_HANDLER"
+        return SimpleNamespace(status=FakeStatus(status))
+
+
 class FakePairing:
-    """Fake DeviceInformationPairing recording pair/unpair calls in order."""
+    """Fake DeviceInformationPairing recording custom-pair/unpair calls in order."""
 
     def __init__(
         self,
@@ -223,24 +286,33 @@ class FakePairing:
         exc: BaseException | None = None,
         unpair_exc: BaseException | None = None,
         delay: float = 0.0,
+        custom: FakeCustomPairing | None = None,
+        on_request_exc: BaseException | None = None,
     ) -> None:
         self.is_paired = is_paired
         self.status = status
         self.exc = exc
         self.unpair_exc = unpair_exc
         self.delay = delay
-        self.pair_calls = 0
         self.unpair_calls = 0
         self.log: list[str] = []
+        self.custom = (
+            custom
+            if custom is not None
+            else FakeCustomPairing(
+                status=status,
+                exc=exc,
+                delay=delay,
+                log=self.log,
+                on_request_exc=on_request_exc,
+            )
+        )
+        if self.custom.log is not self.log:
+            self.custom.log = self.log
 
-    async def pair_async(self) -> Any:
-        self.pair_calls += 1
-        self.log.append("pair")
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        if self.exc is not None:
-            raise self.exc
-        return SimpleNamespace(status=FakeStatus(self.status))
+    @property
+    def pair_calls(self) -> int:
+        return len(self.custom.pair_calls) if self.custom is not None else 0
 
     async def unpair_async(self) -> Any:
         self.unpair_calls += 1
@@ -396,6 +468,11 @@ def install_live_search(
         "DeviceInformationKind",
         SimpleNamespace(ASSOCIATION_ENDPOINT=5),
     )
+    monkeypatch.setattr(
+        bluetooth_manager,
+        "DevicePairingKinds",
+        SimpleNamespace(CONFIRM_ONLY="CONFIRM_ONLY"),
+    )
     monkeypatch.setattr(bluetooth_manager, "BluetoothLEDevice", FakeBluetoothLEDevice)
     monkeypatch.setattr(bluetooth_manager, "BleakScanner", FakeBleakScanner)
     return created, FakeBluetoothLEDevice
@@ -541,6 +618,8 @@ def test_pair_status_message_mapping(status: str, expected_success: bool, fragme
     result = _pair_status_message(SimpleNamespace(status=FakeStatus(status)))
     assert result.success is expected_success
     assert fragment in result.message
+    assert result.pairing_status == status
+    assert result.detail == f"Custom pairing (CONFIRM_ONLY) status: {status}"
 
 
 def test_classic_live_search_matches_by_mac_and_pairs_through_device_information(
@@ -561,7 +640,15 @@ def test_classic_live_search_matches_by_mac_and_pairs_through_device_information
     assert result.transport == "classic"
     assert result.matched_by == "mac"
     assert result.matched_value == MAC2
+    assert result.pairing_status == "PAIRED"
+    assert result.detail == "Custom pairing (CONFIRM_ONLY) status: PAIRED"
     assert pairing.pair_calls == 1
+    assert pairing.custom.pair_calls == ["CONFIRM_ONLY"]
+    assert len(pairing.custom.request_args) == 1
+    assert pairing.custom.request_args[0].accept_calls == 1
+    assert pairing.custom.added_tokens == [1]
+    assert pairing.custom.removed_tokens == [1]
+    assert pairing.custom.handlers == []
     assert pairing.unpair_calls == 0
     assert fake_ledevice.calls == []
     assert created.selectors == [SELECTOR_UNPAIRED, SELECTOR_PAIRED]
@@ -575,6 +662,7 @@ def test_classic_live_search_matches_by_mac_and_pairs_through_device_information
     assert statuses[0].state.label == "Buscando mando en pairing..."
     assert "encontrado por MAC" in statuses[1].detail
     assert "Classic HID" in statuses[1].detail
+    assert "Custom Pairing (CONFIRM_ONLY)" in statuses[1].detail
 
 
 def test_classic_live_search_uses_paired_selector_and_matches_rotated_name(
@@ -621,8 +709,10 @@ def test_pair_candidate_unpairs_again_when_ghost_still_paired(monkeypatch: pytes
     result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
 
     assert result.success is True
-    assert pairing.log == ["unpair", "pair"]
+    assert pairing.log == ["unpair", "custom_pair"]
     assert pairing.is_paired is False
+    assert pairing.custom.request_args[0].accept_calls == 1
+    assert pairing.custom.removed_tokens == [1]
 
 
 def test_pair_candidate_unpair_failure_still_attempts_pair(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -637,6 +727,130 @@ def test_pair_candidate_unpair_failure_still_attempts_pair(monkeypatch: pytest.M
 
     assert result.success is True
     assert pairing.unpair_calls == 1 and pairing.pair_calls == 1
+
+
+def test_custom_pairing_reports_failed_status_and_removes_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pairing = FakePairing(status="FAILED")
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=pairing)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, original_name="WindSeeker II")
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+
+    assert result.success is False
+    assert result.code == "failed"
+    assert result.pairing_status == "FAILED"
+    assert result.detail == "Custom pairing (CONFIRM_ONLY) status: FAILED"
+    assert result.message == "Windows no completó el emparejamiento."
+    assert pairing.custom.pair_calls == ["CONFIRM_ONLY"]
+    assert pairing.custom.request_args[0].accept_calls == 1
+    assert pairing.custom.added_tokens == [1]
+    assert pairing.custom.removed_tokens == [1]
+    assert pairing.custom.handlers == []
+
+
+def test_custom_pairing_reports_access_denied_and_already_paired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    denied = FakePairing(status="ACCESS_DENIED")
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=denied)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, original_name="WindSeeker II")
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+    assert result.success is False
+    assert result.pairing_status == "ACCESS_DENIED"
+    assert result.detail == "Custom pairing (CONFIRM_ONLY) status: ACCESS_DENIED"
+    assert "administrador" in result.message
+
+    already = FakePairing(status="ALREADY_PAIRED")
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=already)
+    install_live_search(monkeypatch, unpaired=[info])
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+    assert result.success is True
+    assert result.pairing_status == "ALREADY_PAIRED"
+    assert "ya estaba emparejado" in result.message
+
+
+def test_custom_pairing_missing_custom_object_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(status="PAIRED")
+    pairing.custom = None  # type: ignore[assignment]
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=pairing)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, original_name="WindSeeker II")
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+
+    assert result.success is False
+    assert result.code == "no_custom_pairing"
+    assert "Custom Pairing" in result.message
+    assert pairing.pair_calls == 0
+
+
+def test_custom_pairing_timeout_and_exception_still_remove_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slow = FakePairing(status="PAIRED", delay=0.2)
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=slow)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, protocol=ConnectionProtocol.CLASSIC, original_name="WindSeeker II")
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    timed_out = asyncio.run(
+        make_manager(classic_timeout=0.03)._pair_candidate(profile, candidate)
+    )
+    assert timed_out.success is False
+    assert timed_out.code == "pair_timeout"
+    assert timed_out.pairing_status == "TIMEOUT"
+    assert "TIMEOUT" in timed_out.detail
+    assert slow.custom.removed_tokens == [1]
+    assert slow.custom.handlers == []
+
+    exploding = FakePairing(exc=RuntimeError("custom pairing boom"))
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=exploding)
+    install_live_search(monkeypatch, unpaired=[info])
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+    failed = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+    assert failed.success is False
+    assert failed.code == "exception"
+    assert "custom pairing boom" in failed.detail
+    assert exploding.custom.request_args[0].accept_calls == 1
+    assert exploding.custom.removed_tokens == [1]
+    assert exploding.custom.handlers == []
+
+
+def test_custom_pairing_accept_handler_failure_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(status="PAIRED")
+    info = make_watcher_info("WindSeeker II", MAC2, pairing=pairing)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, original_name="WindSeeker II")
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+    original_accept = FakePairingRequestedArgs.accept
+
+    def broken_accept(self: FakePairingRequestedArgs) -> None:
+        raise RuntimeError("accept failed")
+
+    monkeypatch.setattr(FakePairingRequestedArgs, "accept", broken_accept)
+    # Pairing fails at the handler simulation because no accept occurred; production
+    # must still remove its handler and surface the resulting status without crashing.
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+    monkeypatch.setattr(FakePairingRequestedArgs, "accept", original_accept)
+    assert result.success is False
+    assert result.pairing_status == "REJECTED_BY_HANDLER"
+    assert pairing.custom.removed_tokens == [1]
 
 
 def test_classic_live_search_timeout_reports_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -810,6 +1024,7 @@ def make_cache(
     elevated: bool = True,
     mac: str = MAC2,
     unpaired: tuple[str, ...] = ("classic",),
+    win32_code: int = 0,
 ) -> CacheCleanResult:
     nodes = [
         PnpNode(instance_id=f"BTHENUM\\DEV_{compact(mac)}\\{index}")
@@ -824,6 +1039,8 @@ def make_cache(
         display_name="Mando de prueba",
         unpair=UnpairResult(mac=mac, unpaired=list(unpaired)),
         cleanup=cleanup,
+        win32_removed=win32_code in {0, 1168},
+        win32_code=win32_code,
     )
 
 
@@ -899,7 +1116,9 @@ def success_attempt(
     return bluetooth_manager.PairAttemptResult(
         True,
         message,
+        detail="Custom pairing (CONFIRM_ONLY) status: PAIRED",
         code="paired",
+        pairing_status="PAIRED",
         transport=transport,
         matched_by=matched_by,
         matched_value=matched_value,
@@ -914,12 +1133,14 @@ def failure_attempt(
     detail: str = "",
     matched_by: str = "",
     matched_value: str = "",
+    pairing_status: str = "",
 ) -> bluetooth_manager.PairAttemptResult:
     return bluetooth_manager.PairAttemptResult(
         False,
         message,
         detail=detail,
         code=code,
+        pairing_status=pairing_status,
         transport=transport,
         matched_by=matched_by,
         matched_value=matched_value,
@@ -956,8 +1177,11 @@ def test_reconnect_classic_happy_path_emits_progress_in_order(
     assert outcome.removed_nodes == 1
     assert "encontrado por nombre «Wireless Controller»" in outcome.message
     assert "conectado por Classic HID" in outcome.message
+    assert "PAIRED" in outcome.message
+    assert "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0)." in outcome.detail
     assert "Emparejamiento nativo eliminado en Windows (Classic HID)" in outcome.detail
     assert "encontrado por nombre «Wireless Controller» vía Classic HID y conectado" in outcome.detail
+    assert "Custom pairing (CONFIRM_ONLY) status: PAIRED" in outcome.detail
     assert search_calls == [("classic",)]
     assert cleanup_calls[0]["unpair_timeout"] == manager._unpair_timeout
     assert [status.state for status in statuses] == [
@@ -1073,9 +1297,10 @@ def test_reconnect_auto_reports_both_failures(monkeypatch: pytest.MonkeyPatch) -
                 failure_attempt(
                     "classic",
                     "Falló Classic.",
-                    detail="st=FAILED",
+                    detail="Custom pairing (CONFIRM_ONLY) status: FAILED",
                     matched_by="name",
                     matched_value="Gamepad Pro",
+                    pairing_status="FAILED",
                 ),
                 failure_attempt("", "No se detectó por BLE en 14 s."),
             ],
@@ -1217,6 +1442,7 @@ def test_clean_only_unpairs_cleans_and_never_searches(monkeypatch: pytest.Monkey
     assert search_calls == []
     assert len(cleanup_calls) == 1
     assert [status.state for status in statuses] == [ConnectionState.CLEANING, ConnectionState.READY]
+    assert "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0)" in statuses[1].detail
     assert "Emparejamiento nativo eliminado en Windows (Classic HID y BLE)" in statuses[1].detail
     assert "2 nodo(s) BTHENUM/BTHLE eliminado(s)" in statuses[1].detail
     assert "La caché está lista" in statuses[1].detail

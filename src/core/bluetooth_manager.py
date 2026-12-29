@@ -53,13 +53,18 @@ try:  # pragma: no cover - WinRT is only available on Windows
         BluetoothDevice,
         BluetoothLEDevice,
     )
-    from winsdk.windows.devices.enumeration import DeviceInformation, DeviceInformationKind
+    from winsdk.windows.devices.enumeration import (
+        DeviceInformation,
+        DeviceInformationKind,
+        DevicePairingKinds,
+    )
 except Exception as exc:  # pragma: no cover - allows importing modules on non-Windows
     BluetoothConnectionStatus = None  # type: ignore[assignment]
     BluetoothDevice = None  # type: ignore[assignment]
     BluetoothLEDevice = None  # type: ignore[assignment]
     DeviceInformation = None  # type: ignore[assignment]
     DeviceInformationKind = None  # type: ignore[assignment]
+    DevicePairingKinds = None  # type: ignore[assignment]
     _WINSDK_IMPORT_ERROR: BaseException | None = exc
 else:
     _WINSDK_IMPORT_ERROR = None
@@ -105,6 +110,7 @@ class PairAttemptResult:
     message: str
     detail: str = ""
     code: str = ""
+    pairing_status: str = ""
     transport: str = ""
     matched_by: str = ""
     matched_value: str = ""
@@ -235,18 +241,33 @@ def _status_name(status: Any) -> str:
 def _pair_status_message(result: Any) -> PairAttemptResult:
     status = getattr(result, "status", None)
     name = _status_name(status)
+    detail = f"Custom pairing (CONFIRM_ONLY) status: {name}"
     if name in {"PAIRED", "ALREADY_PAIRED"}:
         if name == "PAIRED":
-            return PairAttemptResult(True, "Emparejamiento completado.", code=name.lower())
+            return PairAttemptResult(
+                True,
+                "Emparejamiento completado.",
+                detail=detail,
+                code=name.lower(),
+                pairing_status=name,
+            )
         return PairAttemptResult(
             True,
             "Windows indica que el mando ya estaba emparejado.",
+            detail=detail,
             code=name.lower(),
+            pairing_status=name,
         )
     message = _PAIR_FAILURE_MESSAGES.get(
         name, "Windows no completó el emparejamiento (estado: %s)." % name
     )
-    return PairAttemptResult(False, message, detail=f"DevicePairingResultStatus={name}", code=name.lower())
+    return PairAttemptResult(
+        False,
+        message,
+        detail=detail,
+        code=name.lower(),
+        pairing_status=name,
+    )
 
 
 def _safe_close(device: Any) -> None:
@@ -884,13 +905,16 @@ class BluetoothManager:
         match_text = attempt.match_description or "MAC"
         detail = (
             f"{cleanup_summary} «{alias}» encontrado por {match_text} vía {label} y conectado. "
-            f"{attempt.message}{warning_suffix}"
+            f"{attempt.message}"
+            + (f" {attempt.detail}" if attempt.detail else "")
+            + warning_suffix
         ).strip()
         _notify(on_progress, ConnectionState.CONNECTED, "Conectado", detail)
+        status_note = f"; {attempt.pairing_status}" if attempt.pairing_status else ""
         return ReconnectOutcome(
             True,
             ConnectionState.CONNECTED,
-            f"«{alias}» conectado por {label} (encontrado por {match_text}).",
+            f"«{alias}» conectado por {label} (encontrado por {match_text}{status_note}).",
             detail=detail,
             method=attempt.transport,
             removed_nodes=cache.removed_count,
@@ -964,7 +988,7 @@ class BluetoothManager:
             "Emparejando...",
             (
                 f"Mando encontrado por {match_text} vía {label}{mac_suffix}. "
-                f"Solicitando emparejamiento {label} a Windows…"
+                f"Solicitando Custom Pairing (CONFIRM_ONLY) {label} a Windows…"
             ),
         )
         attempt = await self._pair_candidate(profile, candidate)
@@ -1147,7 +1171,7 @@ class BluetoothManager:
         profile: ControllerProfile,
         candidate: PairingCandidate,
     ) -> PairAttemptResult:
-        """Call ``DeviceInformation.pairing.pair_async()`` for a live match."""
+        """Pair a live match with Custom Pairing (``CONFIRM_ONLY`` + accept handler)."""
 
         label = _label_for(candidate.transport)
         base_fields: dict[str, Any] = {
@@ -1199,29 +1223,76 @@ class BluetoothManager:
                 )
 
             # Defensive second unpair: if the Bluetooth service rebuilt the
-            # ghost node between cleanup and discovery, remove the link key
-            # again so pair_async negotiates a fresh one instead of ALREADY_PAIRED.
+            # ghost node between cleanup and discovery, remove the pairing
+            # again so custom pairing negotiates a fresh one instead of ALREADY_PAIRED.
             try:
                 if bool(getattr(pairing, "is_paired", False)):
                     await asyncio.wait_for(pairing.unpair_async(), timeout=self._unpair_timeout)
             except Exception as exc:  # pragma: no cover - defensive best effort
-                logger.debug("No se pudo desemparejar antes de pair_async (%s): %s", label, exc)
+                logger.debug("No se pudo desemparejar antes del custom pairing (%s): %s", label, exc)
 
-            timeout = self._classic_timeout if candidate.transport == _SCAN_CLASSIC else self._ble_timeout
-            try:
-                result = await asyncio.wait_for(pairing.pair_async(), timeout=timeout)
-            except TimeoutError:
+            custom = getattr(pairing, "custom", None)
+            if custom is None:
                 return PairAttemptResult(
                     False,
                     (
-                        f"El emparejamiento {label} agotó el tiempo de espera. "
-                        "Pon el mando en modo pairing y vuelve a intentarlo."
+                        f"Windows no expuso Custom Pairing para el mando encontrado vía {label}. "
+                        "No se usó el pair_async estándar porque falla con mandos HID sin PIN."
                     ),
-                    detail=f"pair_async > {timeout:.1f}s",
-                    code="pair_timeout",
+                    code="no_custom_pairing",
                     **base_fields,
                 )
+            if DevicePairingKinds is None:
+                return PairAttemptResult(
+                    False,
+                    "winsdk no expuso DevicePairingKinds para el Custom Pairing.",
+                    code="no_pairing_kinds",
+                    **base_fields,
+                )
+
+            def on_pairing_requested(_sender: Any, args: Any) -> None:
+                # HID controllers without a PIN only need the confirmation event
+                # to be accepted; this is what the stock pair_async() failed to do.
+                try:
+                    args.accept()
+                except Exception:  # pragma: no cover - handler must never abort pairing
+                    logger.debug("No se pudo aceptar la solicitud de pairing", exc_info=True)
+
+            timeout = self._classic_timeout if candidate.transport == _SCAN_CLASSIC else self._ble_timeout
+            token: Any = None
+            try:
+                token = custom.add_pairing_requested(on_pairing_requested)
+                try:
+                    result = await asyncio.wait_for(
+                        custom.pair_async(DevicePairingKinds.CONFIRM_ONLY),
+                        timeout=timeout,
+                    )
+                except TimeoutError:
+                    return PairAttemptResult(
+                        False,
+                        (
+                            f"El Custom Pairing {label} agotó el tiempo de espera. "
+                            "Pon el mando en modo pairing y vuelve a intentarlo."
+                        ),
+                        detail=f"Custom pairing (CONFIRM_ONLY) status: TIMEOUT (>{timeout:.1f}s)",
+                        code="pair_timeout",
+                        pairing_status="TIMEOUT",
+                        **base_fields,
+                    )
+            finally:
+                if token is not None:
+                    try:
+                        custom.remove_pairing_requested(token)
+                    except Exception:  # pragma: no cover - best effort cleanup
+                        logger.debug("No se pudo retirar el handler de pairing", exc_info=True)
+
             outcome = _pair_status_message(result)
+            logger.info(
+                "Custom pairing CONFIRM_ONLY %s (%s) -> %s",
+                label,
+                candidate.match_description,
+                outcome.pairing_status,
+            )
             for key, value in base_fields.items():
                 setattr(outcome, key, value)
             return outcome
@@ -1275,14 +1346,18 @@ class BluetoothManager:
     def _cleanup_failure(
         profile: ControllerProfile, cache: CacheCleanResult
     ) -> tuple[str, str]:
+        parts: list[str] = []
         if cache.requires_elevation:
             message = "Se requieren permisos de administrador para limpiar la caché Bluetooth."
-            detail = (
+            parts.append(
                 "Super Connect necesita privilegios de administrador para ejecutar "
                 "pnputil /remove-device. Pulsa «Elevación requerida» en la cabecera "
                 "o vuelve a abrir la app como administrador y reintenta."
             )
-            return message, detail
-        message = f"No se pudo limpiar la caché de «{profile.alias}»."
-        detail = cache.failure_detail or cache.summary_message()
-        return message, detail
+        else:
+            message = f"No se pudo limpiar la caché de «{profile.alias}»."
+            parts.append(cache.failure_detail or cache.summary_message())
+        summary = cache.summary_message()
+        if summary and summary not in parts[0]:
+            parts.append(summary)
+        return message, "\n".join(part for part in parts if part)

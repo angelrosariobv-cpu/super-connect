@@ -72,10 +72,13 @@ Super Connect turns that repair ritual into a saved profile and a single click:
 
 1. **Register once** — pick a controller already known to Windows or scan for one in pairing mode (Classic inquiry +
    active BLE), give it an alias and confirm its category and protocol.
-2. **Press ⚡ RECONNECT** — the app first removes the pairing's link key from Windows with a native WinRT
-   `pairing.unpair_async()` (Classic and/or BLE), then deletes any residual `BTHENUM`/`BTHLE` ghost nodes and runs a
-   live 14-second search (Classic `DeviceWatcher` + active `BleakScanner`) that matches the saved MAC **or** the
-   controller name. As soon as the controller is seen, it pairs through that live `DeviceInformation.pairing.pair_async()`.
+2. **Press ⚡ RECONNECT** — the app first removes the pairing at its root with Win32 `BluetoothRemoveDevice`
+   (`bthprops.cpl`, which clears the link key / remembered device from the Bluetooth registry cache), then runs
+   `unpair_async()` for Classic/BLE transport state, deletes any residual `BTHENUM`/`BTHLE` PnP nodes, and runs a live
+   14-second search (Classic `DeviceWatcher` + active `BleakScanner`) matching the saved MAC **or** the controller name
+   (including `WindSeeker`, `Gamepad`, `Pro Controller`, `Wireless Controller`, `Xbox Wireless Controller`). As soon as
+   the controller is seen, it pairs through **Custom Pairing** (`CONFIRM_ONLY` + `args.accept()` handler) on the live
+   `DeviceInformation.pairing.custom`.
 3. **Watch it happen** — each card shows a live, colour-coded status (`Limpiando caché...` →
    `Buscando mando en pairing...` → `Emparejando...` → `Conectado`) and a three-step tracker
    (`Limpiar caché → Emparejar → Conectado`). No operation blocks the UI.
@@ -103,7 +106,7 @@ The registration dialog always lets you confirm or override the suggested catego
 | **Sony DualShock 4 (PS4)** | `Wireless Controller`, `DUALSHOCK 4` | VID `054C` + PID `05C4` / `09CC` (Sony) | `classic` | Blue gamepad with coloured face buttons |
 | **Sony DualSense (PS5)** | `DualSense Wireless Controller`, `DualSense Edge` | `DualSense` / `PS5` names, VID `054C` + PID `0CE6` / `0DF2` | `classic` | Cyan → violet gamepad |
 | **Generic PS4 clone** | `Wireless Controller`, `PS4 Wireless Controller` | PS4 name with a third-party VID, or a BLE-only `Wireless Controller` | `classic` | Indigo gamepad with clone sparkle |
-| **Hybrid (Temu / Xbox-Switch / BLE)** | `Gamepad Pro`, `Temu Pro`, `8BitDo …`, `GameSir …`, `Flydigi …`, `Xbox-Switch …`, dual-transport `Gamepad` | Hybrid brand markers, or the same MAC seen over both Classic and BLE | `auto` (Classic → BLE) | Amber → pink gamepad with lightning bolt |
+| **Hybrid (Temu / WindSeeker / Xbox-Switch / BLE)** | `WindSeeker II`, `Gamepad`, `Gamepad Pro`, `Temu Pro`, `8BitDo …`, `GameSir …`, `Xbox-Switch …`, dual-transport pads | `WindSeeker` / `Gamepad` / hybrid brand markers, or the same MAC seen over both Classic and BLE | `auto` (Classic → BLE) | Amber → pink gamepad with lightning bolt |
 | **Xbox Wireless** | `Xbox Wireless Controller`, `Xbox One Controller` | `Xbox` name markers | `auto` | Green gamepad |
 | **Generic** | headphones, keyboards, unknown Bluetooth devices | Fallback when no controller rule matches | `ble` / `classic` when observed, otherwise `auto` | Slate gamepad |
 
@@ -111,12 +114,18 @@ Protocol semantics (reconnect):
 
 - **`classic`** — live search with `DeviceInformation.create_watcher(...)` using both
   `BluetoothDevice.get_device_selector_from_pairing_state(False)` (unpaired devices in pairing mode) and
-  `BluetoothDevice.get_device_selector()` (paired cache); the first MAC/name match pairs through its
-  `DeviceInformation.pairing.pair_async()`.
+  `BluetoothDevice.get_device_selector()` (paired cache); the first MAC/name match is paired with Custom Pairing.
 - **`ble`** — active `BleakScanner` search matched by MAC or name; the live BLE address is opened with
-  `BluetoothLEDevice.from_bluetooth_address_async(...)` and paired through `device_information.pairing.pair_async()`.
+  `BluetoothLEDevice.from_bluetooth_address_async(...)` and paired with Custom Pairing through its
+  `device_information.pairing.custom`.
 - **`auto`** — Classic watchers and the BLE scanner run **in parallel** during the same 14-second window. If the first
-  match is found but `pair_async()` fails, the other radio is searched again as a fallback.
+  match is found but pairing fails, the other radio is searched again as a fallback.
+
+**Custom Pairing (no PIN):** standard `pairing.pair_async()` fails silently on generic HID controllers such as the
+*WindSeeker II* (Shenzhen Newdragon, Switch/PC multi-mode) that have no PIN. Super Connect registers a
+`pairing_requested` handler that calls `args.accept()` and awaits
+`custom.pair_async(DevicePairingKinds.CONFIRM_ONLY)`, always removing the handler token in `finally`. The exact
+`result.status.name` (`PAIRED`, `ALREADY_PAIRED`, `FAILED`, `ACCESS_DENIED`, …) is shown in the activity log/status bar.
 
 Why live search instead of `from_bluetooth_address_async(saved_mac)`? Many hybrid controllers rotate or mask their
 Bluetooth address in pairing mode, so the stored MAC is not visible to Windows even though the controller appears in
@@ -145,12 +154,18 @@ For a saved controller with MAC `AA:BB:CC:DD:EE:FF` and protocol `classic`, `ble
 Click RECONNECT
   │
   ├─ 1. Card → "Limpiando caché..." (amber, pulsing)
-  │     a) Native WinRT unpair (before touching PnP):
+  │     a) Root removal with Win32:
+  │          BLUETOOTH_ADDRESS.ullLong = int("AABBCCDDEEFF", 16)   (+ 8 bytes, little-endian bytes)
+  │          ctypes.WinDLL("bthprops.cpl").BluetoothRemoveDevice(byref(addr))
+  │            return 0    → ERROR_SUCCESS: pairing removed from the Bluetooth registry cache
+  │            return 1168 → ERROR_NOT_FOUND: already absent (treated as success)
+  │            any other → exact return code logged; cleanup continues with secondary steps
+  │     b) Native WinRT unpair (transport state):
   │          BluetoothDevice.from_bluetooth_address_async(mac_int)      → Classic device_information
   │          BluetoothLEDevice.from_bluetooth_address_async(mac_int)    → BLE device_information
-  │          if pairing.is_paired: await pairing.unpair_async()         (link key removed from the service cache)
+  │          if pairing.is_paired: await pairing.unpair_async()
   │          missing devices / already-unpaired / errors are silent no-ops
-  │     b) Residual PnP nodes:
+  │     c) Residual PnP nodes (always after BluetoothRemoveDevice):
   │          PowerShell (hidden, -NoProfile -EncodedCommand):
   │            Get-PnpDevice
   │            filter InstanceId matching ^(BTHENUM|BTHLE|BTHLEDevice)\ and containing AABBCCDDEEFF
@@ -165,27 +180,36 @@ Click RECONNECT
   │     Match = saved MAC (any separators) OR name (original_name / alias, case & punctuation insensitive)
   │
   ├─ 3. Card → "Emparejando..." (cyan, pulsing) as soon as the first match arrives
-  │     Classic match → live DeviceInformation.pairing.pair_async()          (timeout 26 s)
+  │     Classic match → live watcher DeviceInformation.pairing.custom
   │     BLE match     → BluetoothLEDevice.from_bluetooth_address_async(live_mac)
-  │                     → device_information.pairing.pair_async()          (timeout 26 s)
-  │     If the live pairing still reports is_paired, unpair_async() is called once more first.
+  │                     → device_information.pairing.custom
+  │     Custom Pairing (no PIN):
+  │       def on_pairing_requested(sender, args): args.accept()
+  │       token = custom.add_pairing_requested(on_pairing_requested)
+  │       try:    result = await custom.pair_async(DevicePairingKinds.CONFIRM_ONLY)   (timeout 26 s)
+  │       finally: custom.remove_pairing_requested(token)
+  │     The exact result.status.name (PAIRED / ALREADY_PAIRED / FAILED / ACCESS_DENIED / …)
+  │     is written to the activity log and status bar.
   │
   ├─ 4a. Success → "Conectado" (green), timestamp saved to controllers.json
-  │      "Emparejamiento nativo eliminado en Windows (Classic HID) para DualSense. Sin nodos PnP fantasma.
-  │       «DualSense» encontrado por nombre «DualSense Wireless Controller» vía Classic HID y conectado."
+  │      "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0).
+  │       Emparejamiento nativo eliminado en Windows (Classic HID) ... «WindSeeker II» encontrado por
+  │       nombre «WindSeeker II» vía Classic HID y conectado. Emparejamiento completado.
+  │       Custom pairing (CONFIRM_ONLY) status: PAIRED."
   │
-  └─ 4b. Failure → "Error" (red) + tooltip/detail:
-         e.g. "No se pudo reconectar «Temu Pro» por Classic ni por BLE."
-              "Classic HID: El emparejamiento Classic HID agotó el tiempo de espera…"
-              "BLE: No se detectó «Temu Pro» en modo pairing por BLE en 14 s…"
+  └─ 4b. Failure → "Error" (red) + tooltip/detail: every detail line is logged in the status bar,
+         including the exact Custom Pairing status, e.g.:
+         "No se pudo reconectar «WindSeeker II» por Classic HID."
+         "Classic HID: Windows no completó el emparejamiento. (Custom pairing (CONFIRM_ONLY) status: FAILED)"
 ```
 
 Key details:
 
-- **No ghost resurrection**: the link key is removed before `pnputil`. Windows' Bluetooth service can no longer rebuild
-  the node behind our back (which is why removing only the PnP node made the device reappear while Settings stayed open).
+- **No ghost resurrection**: `BluetoothRemoveDevice` deletes the pairing at the root in the Bluetooth registry cache
+  before any secondary cleanup, so Windows' Bluetooth service cannot rebuild the node behind our back. WinRT
+  `unpair_async()` and `pnputil` then clear transport and PnP leftovers.
 - If cleanup finds nodes but the process is **not elevated**, pnputil is never invoked; the card turns red and explains
-  how to elevate. Native unpairing itself does not require admin rights.
+  how to elevate. The Win32 return code is still included in the error detail/log.
 - For `auto`, Classic and BLE run together in the first search window. If a match was found but pairing failed, the
   other radio gets its own live-search window.
 - Only exact MAC matches on `BTHENUM`/`BTHLE`/`BTHLEDevice` nodes (or explicitly supplied instance IDs that pass the
@@ -198,9 +222,9 @@ Key details:
 ```mermaid
 flowchart LR
     UI["PyQt6 UI<br/>MainWindow · ControllerCard · RegisterDialog"] -->|"QThread + asyncio bridge<br/>signals: progress · succeeded · failed"| M["BluetoothManager"]
-    M -->|"asyncio.to_thread + hidden PowerShell"| P["pnp_cleaner<br/>WinRT unpair_async · Get-PnpDevice · pnputil"]
-    M -->|"DeviceWatcher: unpaired + paired selectors"| C["winsdk<br/>DeviceInformation.pairing"]
-    M -->|"BleakScanner + WinRT BLE"| B["bleak + winsdk<br/>live MAC → BluetoothLEDevice"]
+    M -->|"ctypes bthprops.cpl + asyncio.to_thread"| P["pnp_cleaner<br/>Win32 BluetoothRemoveDevice · unpair_async · pnputil"]
+    M -->|"DeviceWatcher: unpaired + paired selectors"| C["winsdk<br/>pairing.custom · CONFIRM_ONLY"]
+    M -->|"BleakScanner + WinRT BLE"| B["bleak + winsdk<br/>live MAC → pairing.custom"]
     M --> S["ControllerStore<br/>atomic JSON"]
     UI --> S
     S --> J[("config/controllers.json<br/>git-ignored")]
@@ -230,8 +254,8 @@ super-connect/
 │   │   ├── models.py              # DeviceType, ConnectionProtocol, ConnectionState, ControllerProfile…
 │   │   ├── storage.py             # atomic ControllerStore + corrupt-file quarantine
 │   │   ├── device_profiles.py     # VID/PID parsing, classification rules, UI metadata
-│   │   ├── pnp_cleaner.py         # native WinRT unpair_async first, then PowerShell + pnputil node removal
-│   │   ├── bluetooth_manager.py   # listing, live DeviceWatcher/BLE search (MAC or name), pairing, reconnect
+│   │   ├── pnp_cleaner.py         # Win32 BluetoothRemoveDevice (bthprops.cpl) → unpair_async → PowerShell + pnputil
+│   │   ├── bluetooth_manager.py   # live DeviceWatcher/BLE search (MAC or name) + Custom Pairing CONFIRM_ONLY
 │   │   ├── elevation.py           # IsUserAnAdmin + ShellExecuteW("runas")
 │   │   └── paths.py               # dev / frozen / SUPER_CONNECT_HOME locations
 │   └── ui/
@@ -247,7 +271,7 @@ super-connect/
 │       └── styles/
 │           ├── dark_theme.qss     # complete dark gaming/Fluent theme
 │           └── chevron_down.png   # generated arrow for QComboBox
-├── tests/                         # 141 pytest tests (models, storage, classification, PnP, live pairing)
+├── tests/                         # 155 pytest tests (models, storage, classification, Win32/PnP, live custom pairing)
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── super_connect.spec             # PyInstaller: --onefile --noconsole --uac-admin + assets
@@ -419,11 +443,16 @@ The suite covers:
 - `Get-PnpDevice` JSON parsing (service-node filtering, VID/PID hints, dual-transport promotion);
 - PnP node filtering, optional instance-ID inputs, PowerShell encoding, `pnputil` return codes, non-admin refusal and
   dry runs;
+- Win32 root removal: `BLUETOOTH_ADDRESS.ullLong` encoding, `bthprops.cpl` loading, return codes `0`/`1168`/other,
+  exact-code logging, and strict `BluetoothRemoveDevice → unpair → pnputil` ordering;
 - native WinRT unpair: Classic + BLE `unpair_async()` calls, silent handling of missing devices, already-paired checks,
-  exceptions, failed/already-unpaired statuses, and strict `unpair → pnputil` ordering;
+  exceptions, failed/already-unpaired statuses;
 - live pairing search with fake `DeviceWatcher` (unpaired + paired selectors) and `BleakScanner` objects: MAC matches
   with `:`/`-`/no separators, name matches (original name or alias) when the MAC rotates, parallel Classic + BLE
   search, BLE open retries/timeouts, defensive re-unpair, and pairing-result failure mapping;
+- Custom Pairing (`CONFIRM_ONLY`): `pairing_requested` handler registration, `args.accept()` invocation, handler
+  removal in `finally` on success/failure/timeout/exception, missing `custom` rejection, and exact `status.name` logging
+  (`PAIRED`, `ALREADY_PAIRED`, `FAILED`, `ACCESS_DENIED`, `REJECTED_BY_HANDLER`, `TIMEOUT`);
 - the full reconnect state machine (Classic success, Auto fallback to the other radio, both-fail, not-found with no
   retry, clean-only) including clear found-by-name/MAC and paired-by-Classic/BLE messages.
 
@@ -449,18 +478,23 @@ connection error, and choosing **Add device** again does not help because Window
 Even removing the device in Settings sometimes leaves non-present (“ghost”) PnP nodes behind, which can make the next
 pairing reuse the broken state.
 
-Super Connect targets those two layers in the correct order:
+Super Connect targets those layers in the correct order:
 
-1. **Native WinRT `unpair_async()`** asks the Bluetooth service itself to forget the association and drop the link key.
-   Removing only PnP nodes with `pnputil` is not enough on current Windows builds: the service still holds the pairing
-   in memory and recreates the device node almost immediately (the “ghost device that comes back to life” while
-   *Settings → Bluetooth* stays open).
-2. **`pnputil /remove-device`** then removes whatever residual `BTHENUM`/`BTHLE` nodes the service left behind.
-3. **Live search + pairing** finds the controller through a fresh Classic `DeviceWatcher` (unpaired inquiry selector and
-   paired cache selector) and an active `BleakScanner`, matching the saved MAC **or** the device name. Many hybrid
-   controllers rotate or mask their address in pairing mode; the live `DeviceInformation` therefore carries the real
-   address Windows is currently seeing, and `pairing.pair_async()` is called on that object instead of a stale cached
-   address. A fresh link key is negotiated and the controller connects again.
+1. **Win32 `BluetoothRemoveDevice`** (`bthprops.cpl`) is the root removal: Windows deletes the device's remembered
+   authentication and cached service information from the Bluetooth registry cache (the actual link key entry).
+   Without this call, `unpair_async()` + `pnputil` left the key behind and the device could come back while
+   *Settings → Bluetooth* stayed open. Return code `0` means removed; `1168` (`ERROR_NOT_FOUND`) means it was already
+   absent; any other code is logged exactly and the secondary cleanup still runs.
+2. **WinRT `unpair_async()`** then clears any remaining Classic/BLE transport association state.
+3. **`pnputil /remove-device`** removes whatever residual `BTHENUM`/`BTHLE` PnP nodes are left.
+4. **Live search + Custom Pairing** finds the controller through a fresh Classic `DeviceWatcher` (unpaired inquiry
+   selector and paired cache selector) and an active `BleakScanner`, matching the saved MAC **or** the device name
+   (including `WindSeeker` / `WindSeeker II`, `Gamepad`, `Pro Controller`, `Wireless Controller`). Many hybrid
+   controllers rotate or mask their address in pairing mode, so the live `DeviceInformation` carries the real address.
+   Instead of `pair_async()`, which fails silently on generic no-PIN HID devices, Super Connect attaches a
+   `pairing_requested` handler that calls `args.accept()` and awaits
+   `pairing.custom.pair_async(DevicePairingKinds.CONFIRM_ONLY)`. The exact `result.status.name` is logged so failures
+   such as `FAILED` or `ACCESS_DENIED` are visible instead of silent.
 
 Caveats, honestly stated:
 
@@ -471,8 +505,8 @@ Caveats, honestly stated:
   that the console is off) before pairing it with the PC.
 - The live search waits up to 14 seconds and controllers only answer while in pairing mode. If the controller's
   broadcast name was changed or is completely empty, MAC matching still applies when the stored MAC is current.
-- The PnP cleanup relies on administrator rights because `pnputil /remove-device` requires an elevated token; the native
-  unpair happens first and is harmless when nothing is paired.
+- The PnP cleanup relies on administrator rights because `pnputil /remove-device` requires an elevated token. Win32
+  `BluetoothRemoveDevice` and `unpair_async()` run first; both are harmless when nothing is paired.
 
 ## Troubleshooting
 
@@ -481,7 +515,9 @@ Caveats, honestly stated:
 | Amber **ELEVACIÓN REQUERIDA** and reconnect fails mentioning *administrador* | Click the pill to relaunch elevated, or launch the shortcut / exe and accept UAC. |
 | “No se detectó «…» en modo pairing por Classic HID / BLE en 14 s” | Hold the controller's Sync/pairing buttons until the LED flashes quickly, keep it close, and make sure it is not connected to a console or another PC. If its broadcast name differs from the saved name and its MAC rotates, delete and re-register it while in pairing mode. |
 | “Se detectó el mando por … vía BLE, pero Windows no pudo abrirlo” | The controller stopped advertising between the scan and pairing. Keep it in pairing mode and press **RECONECTAR** again. |
-| The controller is visible in Windows Settings but reconnect says it was not found | Make sure it is in pairing mode (Windows Settings may show cached devices that are not currently pairable). The live search matches by MAC or by the saved original name/alias for up to 14 s. |
+| The controller is visible in Windows Settings but reconnect says it was not found | Make sure it is in pairing mode (Windows Settings may show cached devices that are not currently pairable). The live search matches by MAC or by the saved original name/alias (`WindSeeker II`, `Gamepad`, …) for up to 14 s. |
+| `Custom pairing (CONFIRM_ONLY) status: FAILED / ACCESS_DENIED / AUTHENTICATION_TIMEOUT` | The exact `result.status.name` is written to the activity log and status bar. `ACCESS_DENIED` → run elevated; `AUTHENTICATION_TIMEOUT` / `FAILED` → put the controller back in pairing mode and retry. |
+| `BluetoothRemoveDevice (Win32) devolvió el código …` | `0` = removed, `1168` = already absent; any other Win32 error is logged and the app continues with `unpair_async` + `pnputil`. A code other than `0`/`1168` usually means access denied (run elevated) or a Bluetooth stack/driver error. |
 | Scan shows watches/headphones as **Genérico** | The scanner lists every named Bluetooth device in range; only save the ones you want. Use the category selector to label unusual controllers. |
 | Config error on startup | A backup `config/controllers.corrupt-<timestamp>.json` is created automatically; inspect it and re-register if needed. |
 | Unexpected error dialog | Technical details are in `%TEMP%\superconnect-error.log`. |
@@ -509,15 +545,18 @@ Windows corrompe la caché de emparejamiento de mandos Bluetooth (especialmente 
 mando aparece como emparejado pero no conecta y hay que borrarlo y volver a emparejarlo manualmente.
 
 La app guarda cada mando una sola vez con su alias, MAC, categoría (Switch Pro, DualShock 4, DualSense, clon PS4,
-híbrido Temu/Xbox-Switch, Xbox o genérico) y protocolo explícito (`classic`, `ble` o `auto`). Al pulsar
-**⚡ RECONECTAR**, primero ejecuta un `unpair_async()` nativo de WinRT (Classic y/o BLE) para borrar la clave de enlace
-y evitar que el dispositivo fantasma «resucite»; después limpia los nodos PnP residuales `BTHENUM`/`BTHLE` con
-PowerShell + `pnputil /remove-device`. A continuación inicia una búsqueda en vivo de hasta 14 segundos con
-`DeviceWatcher` de Classic (selector de no emparejados + selector de emparejados) y `BleakScanner` en paralelo,
-coincidiendo por MAC (con o sin separadores) **o** por nombre (nombre original o alias) para mandos que rotan su MAC en
-modo pairing. En cuanto encuentra el dispositivo, empareja con `pair_async()` sobre su `DeviceInformation` real,
-mostrando estados claros (`Limpiando caché...` → `Buscando mando en pairing...` → `Emparejando...` → `Conectado`) sin
-bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por uno y el registro de actividad es colapsable.
+híbrido Temu/Xbox-Switch/WindSeeker, Xbox o genérico) y protocolo explícito (`classic`, `ble` o `auto`). Al pulsar
+**⚡ RECONECTAR**, primero borra el emparejamiento de raíz con Win32 `BluetoothRemoveDevice` (`bthprops.cpl`; código `0`
+= eliminado, `1168` = ya no existía) para que el dispositivo fantasma no «resucite»; después ejecuta `unpair_async()` de
+WinRT y limpia los nodos PnP residuales `BTHENUM`/`BTHLE` con PowerShell + `pnputil /remove-device`. A continuación
+inicia una búsqueda en vivo de hasta 14 segundos con `DeviceWatcher` de Classic (selector de no emparejados + selector
+de emparejados) y `BleakScanner` en paralelo, coincidiendo por MAC (con o sin separadores) **o** por nombre (nombre
+original o alias, incluidos `WindSeeker`, `Gamepad`, `Pro Controller`, `Wireless Controller`) para mandos que rotan su
+MAC en modo pairing. En cuanto encuentra el dispositivo, empareja con **Custom Pairing** (`CONFIRM_ONLY` +
+`args.accept()`) sobre `pairing.custom` y registra el `result.status.name` exacto (`PAIRED`, `ALREADY_PAIRED`, `FAILED`,
+`ACCESS_DENIED`, …), mostrando estados claros (`Limpiando caché...` → `Buscando mando en pairing...` → `Emparejando...`
+→ `Conectado`) sin bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por uno y el registro de
+actividad es colapsable.
 
 - **Stack:** Python 3.12, PyQt6 con QSS oscuro personalizado, `winsdk`, `bleak`, Pillow y PyInstaller.
 - **Privacidad:** `config/controllers.json` está excluido en `.gitignore`; `config/controllers.example.json` solo contiene
@@ -526,4 +565,4 @@ bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por uno y e
   (`--onefile`, `--noconsole`, `--uac-admin`) y crea el acceso directo `Super Connect.lnk` en el Escritorio con
   `WorkingDirectory` en la raíz del proyecto, icono propio y permiso de administrador.
 - **Uso desde código:** `.\.venv\Scripts\python.exe -m src.main`.
-- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (141 pruebas).
+- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (155 pruebas).

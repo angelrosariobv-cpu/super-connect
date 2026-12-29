@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import subprocess
 from types import SimpleNamespace
 from typing import Any
@@ -405,9 +406,18 @@ def test_unpair_device_handles_failed_and_already_unpaired_statuses(monkeypatch:
     assert "Sin emparejamiento activo" in result.summary_message("Mando")
 
 
-def test_clean_bluetooth_cache_runs_unpair_before_pnputil(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_clean_bluetooth_cache_runs_win32_then_unpair_before_pnputil(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     order: list[str] = []
     seen: dict[str, Any] = {}
+
+    def fake_win32(mac_address: str, *, code_out: list[int] | None = None) -> bool:
+        order.append("win32")
+        seen["win32"] = mac_address
+        if code_out is not None:
+            code_out.append(0)
+        return True
 
     async def fake_unpair(mac: str, name: str = "", *, timeout: float = 6.0) -> UnpairResult:
         order.append("unpair")
@@ -419,6 +429,7 @@ def test_clean_bluetooth_cache_runs_unpair_before_pnputil(monkeypatch: pytest.Mo
         seen["remove"] = (mac, name, dry_run, timeout)
         return CleanupResult(mac=mac, display_name=name, elevated=True)
 
+    monkeypatch.setattr(pnp_cleaner, "remove_bluetooth_device_win32", fake_win32)
     monkeypatch.setattr(pnp_cleaner, "unpair_device", fake_unpair)
     monkeypatch.setattr(pnp_cleaner, "remove_device", fake_remove)
 
@@ -426,16 +437,112 @@ def test_clean_bluetooth_cache_runs_unpair_before_pnputil(monkeypatch: pytest.Mo
         pnp_cleaner.clean_bluetooth_cache(MAC, "Switch Pro", timeout=17.0, unpair_timeout=3.0)
     )
 
-    assert order == ["unpair", "remove"]
+    assert order == ["win32", "unpair", "remove"]
+    assert seen["win32"] == MAC
     assert seen["unpair"] == (MAC, "Switch Pro", 3.0)
     assert seen["remove"] == (MAC, "Switch Pro", False, 17.0)
     assert isinstance(result, CacheCleanResult)
+    assert result.win32_removed is True and result.win32_code == 0
     assert result.unpair.unpaired == ["classic"]
     assert result.removed == [] and result.ok is True
     assert result.summary_message() == (
+        "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0). "
         "Emparejamiento nativo eliminado en Windows (Classic HID) para Switch Pro. "
         "No se encontraron nodos PnP fantasma para Switch Pro."
     )
+
+
+class _FakeRemoveFunction:
+    def __init__(self, return_code: int) -> None:
+        self.return_code = return_code
+        self.addresses: list[int] = []
+
+    def __call__(self, address_pointer: Any) -> int:
+        self.addresses.append(int(address_pointer._obj.ullLong))
+        return self.return_code
+
+
+class _FakeBthprops:
+    def __init__(self, return_code: int) -> None:
+        self.BluetoothRemoveDevice = _FakeRemoveFunction(return_code)
+
+
+@pytest.mark.parametrize(
+    ("return_code", "expected_ok", "summary_fragment"),
+    [
+        (0, True, "eliminó el registro de emparejamiento (código 0)"),
+        (1168, True, "el registro ya no existía (código 1168)"),
+        (5, False, "devolvió el código 5"),
+    ],
+)
+def test_remove_bluetooth_device_win32_uses_ullong_and_maps_return_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    return_code: int,
+    expected_ok: bool,
+    summary_fragment: str,
+) -> None:
+    fake_library = _FakeBthprops(return_code)
+    monkeypatch.setattr(pnp_cleaner, "_load_bthprops_library", lambda: fake_library)
+    captured_codes: list[int] = []
+
+    with caplog.at_level("DEBUG", logger="src.core.pnp_cleaner"):
+        result = pnp_cleaner.remove_bluetooth_device_win32(MAC, code_out=captured_codes)
+
+    assert isinstance(pnp_cleaner.BLUETOOTH_ADDRESS(), pnp_cleaner.BLUETOOTH_ADDRESS)
+    assert ctypes.sizeof(pnp_cleaner.BLUETOOTH_ADDRESS) == 8
+    assert fake_library.BluetoothRemoveDevice.addresses == [0xAABBCCDDEE01]
+    assert captured_codes == [return_code]
+    assert result is expected_ok
+    assert str(return_code) in caplog.text
+    cache = pnp_cleaner.CacheCleanResult(
+        mac=MAC,
+        display_name="Mando",
+        unpair=UnpairResult(mac=MAC),
+        cleanup=CleanupResult(mac=MAC, display_name="Mando", elevated=True),
+        win32_removed=result,
+        win32_code=return_code,
+    )
+    assert summary_fragment in cache.summary_message()
+
+
+def test_remove_bluetooth_device_win32_handles_library_failure_and_invalid_mac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken_call(mac_int: int) -> tuple[int, str | None]:
+        return -1, "bthprops.cpl no disponible"
+
+    monkeypatch.setattr(pnp_cleaner, "_call_bluetooth_remove_device", broken_call)
+    codes: list[int] = []
+    assert pnp_cleaner.remove_bluetooth_device_win32(MAC, code_out=codes) is False
+    assert codes == [-1]
+    with pytest.raises(ValueError):
+        pnp_cleaner.remove_bluetooth_device_win32("not-a-mac")
+
+
+def test_load_bthprops_library_uses_bthprops_cpl(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[str] = []
+
+    class FakeFn:
+        argtypes: Any = None
+        restype: Any = None
+
+    class FakeDll:
+        BluetoothRemoveDevice = FakeFn()
+
+    def fake_win_dll(name: str, *, use_last_error: bool = False) -> Any:
+        created.append(name)
+        return FakeDll()
+
+    monkeypatch.setattr(pnp_cleaner, "_bthprops_library", None)
+    monkeypatch.setattr(pnp_cleaner, "_bthprops_load_error", None)
+    monkeypatch.setattr(pnp_cleaner.os, "name", "nt")
+    monkeypatch.setattr(pnp_cleaner.ctypes, "WinDLL", fake_win_dll, raising=False)
+    library = pnp_cleaner._load_bthprops_library()
+    assert created == ["bthprops.cpl"]
+    assert library is not None
+    assert library.BluetoothRemoveDevice.argtypes is not None
+    monkeypatch.setattr(pnp_cleaner, "_bthprops_library", None)
 
 
 def test_remove_device_accepts_extra_instance_ids_with_mac_guard(monkeypatch: pytest.MonkeyPatch) -> None:

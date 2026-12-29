@@ -35,6 +35,11 @@ _HYBRID_NAME_MARKERS = (
     "dareu",
     "betop",
     "machenike",
+    "windseeker",
+    "gamepad",
+    "game pad",
+    "mando pro",
+    "control pro",
     "temu",
     "aliexpress",
     "ali express",
@@ -48,10 +53,6 @@ _HYBRID_NAME_MARKERS = (
     "pro2",
     "hybrid",
     "hibrido",
-    "wireless gamepad",
-    "gamepad pro",
-    "mando pro",
-    "control pro",
 )
 
 _XBOX_NAME_MARKERS = ("xbox", "x-box")

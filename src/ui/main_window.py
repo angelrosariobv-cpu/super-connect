@@ -584,6 +584,9 @@ class MainWindow(QMainWindow):
             self._log(f"{alias}: {status.detail or status.message}", "success")
         elif state is ConnectionState.ERROR:
             self._log(f"{alias}: {status.message}", "error")
+            for detail_line in status.detail.splitlines():
+                if detail_line.strip():
+                    self._log(f"{alias}: {detail_line.strip()}", "error")
         elif state is ConnectionState.READY:
             self._log(f"{alias}: {status.detail or 'Caché lista.'}", "success")
 

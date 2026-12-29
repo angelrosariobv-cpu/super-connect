@@ -193,9 +193,10 @@ def make_main_screenshot(raw_dir: Path, app: QApplication) -> Path:
         ConnectionStatus(
             ConnectionState.CONNECTED,
             "Conectado",
+            "BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0). "
             "Emparejamiento nativo eliminado en Windows (Classic HID) para PS4 Azul de mi primo. "
-            "1 nodo(s) BTHENUM/BTHLE eliminado(s) para PS4 Azul de mi primo. "
-            "«PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado.",
+            "«PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado. "
+            "Custom pairing (CONFIRM_ONLY) status: PAIRED.",
         ),
     )
     window._apply_card_status(
@@ -216,8 +217,8 @@ def make_main_screenshot(raw_dir: Path, app: QApplication) -> Path:
         ),
     )
     for text, level in (
-        ("PS4 Azul de mi primo: Emparejamiento nativo eliminado en Windows (Classic HID). 1 nodo(s) BTHENUM/BTHLE eliminado(s).", "info"),
-        ("PS4 Azul de mi primo: «PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado.", "success"),
+        ("PS4 Azul de mi primo: BluetoothRemoveDevice (Win32) eliminó el registro de emparejamiento (código 0).", "info"),
+        ("PS4 Azul de mi primo: «PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado. Custom pairing (CONFIRM_ONLY) status: PAIRED.", "success"),
         ("DualSense Living: Desemparejando «DualSense Living» y eliminando nodos PnP fantasma…", "warning"),
         ("Clon PS4 Negro: Buscando «Clon PS4 Negro» por Classic HID + BLE (MAC o nombre «Wireless Controller»)…", "info"),
     ):
