@@ -292,7 +292,11 @@ class StepTrack(QWidget):
             self._active, self._done = -1, 0
         elif state is ConnectionState.CLEANING:
             self._active, self._done = 0, 0
-        elif state in {ConnectionState.WAITING, ConnectionState.PAIRING}:
+        elif state in {
+            ConnectionState.WAITING,
+            ConnectionState.SEARCHING,
+            ConnectionState.PAIRING,
+        }:
             self._active, self._done = 1, 1
         elif state is ConnectionState.CONNECTED:
             self._active, self._done, self._connected = 2, 2, True

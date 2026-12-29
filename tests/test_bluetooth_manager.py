@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,9 +10,13 @@ import pytest
 from src.core import bluetooth_manager, pnp_cleaner
 from src.core.bluetooth_manager import (
     BluetoothManager,
+    _candidate_from_ble_detection,
+    _candidate_from_watcher_info,
     _pair_status_message,
     _parse_watcher_info,
+    match_device_identity,
     parse_windows_bluetooth_records,
+    profile_match_names,
 )
 from src.core.models import (
     ConnectionProtocol,
@@ -20,7 +25,13 @@ from src.core.models import (
     ControllerProfile,
     DeviceType,
 )
-from src.core.pnp_cleaner import CleanupResult, PnpCleanerError, PnpNode
+from src.core.pnp_cleaner import (
+    CacheCleanResult,
+    CleanupResult,
+    PnpCleanerError,
+    PnpNode,
+    UnpairResult,
+)
 
 MAC1 = "AA:BB:CC:DD:EE:01"
 MAC2 = "AA:BB:CC:DD:EE:02"
@@ -188,8 +199,12 @@ def test_parse_watcher_info_extracts_mac_and_name() -> None:
 
 
 # --------------------------------------------------------------------------
-# Pairing stages with fake WinRT / Bleak objects
+# Live pairing search (DeviceWatcher + BleakScanner, MAC or name matching)
 # --------------------------------------------------------------------------
+
+
+SELECTOR_UNPAIRED = "SELECTOR_CLASSIC_UNPAIRED"
+SELECTOR_PAIRED = "SELECTOR_CLASSIC_PAIRED"
 
 
 class FakeStatus:
@@ -198,54 +213,77 @@ class FakeStatus:
 
 
 class FakePairing:
+    """Fake DeviceInformationPairing recording pair/unpair calls in order."""
+
     def __init__(
         self,
         *,
         is_paired: bool = False,
         status: str = "PAIRED",
         exc: BaseException | None = None,
+        unpair_exc: BaseException | None = None,
         delay: float = 0.0,
     ) -> None:
         self.is_paired = is_paired
         self.status = status
         self.exc = exc
+        self.unpair_exc = unpair_exc
         self.delay = delay
         self.pair_calls = 0
+        self.unpair_calls = 0
+        self.log: list[str] = []
 
     async def pair_async(self) -> Any:
         self.pair_calls += 1
+        self.log.append("pair")
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.exc is not None:
             raise self.exc
         return SimpleNamespace(status=FakeStatus(self.status))
 
+    async def unpair_async(self) -> Any:
+        self.unpair_calls += 1
+        self.log.append("unpair")
+        if self.unpair_exc is not None:
+            raise self.unpair_exc
+        self.is_paired = False
+        return SimpleNamespace(status=FakeStatus("UNPAIRED"))
 
-class FakeClassicDevice:
-    def __init__(self, pairing: FakePairing, connection_status: int = 0) -> None:
-        self.pairing = pairing
+
+def make_watcher_info(
+    name: str,
+    mac: str,
+    *,
+    pairing: FakePairing | None = None,
+    paired: bool = False,
+) -> Any:
+    return SimpleNamespace(
+        id=f"Bluetooth#Bluetooth02:00:00:00:00:aa-{mac.lower()}",
+        name=name,
+        pairing=pairing if pairing is not None else FakePairing(is_paired=paired),
+    )
+
+
+def make_ble_detection(
+    name: str | None,
+    address: str,
+    *,
+    local_name: str | None = None,
+    rssi: int = -58,
+) -> tuple[Any, Any]:
+    device = SimpleNamespace(name=name, address=address)
+    advertisement = SimpleNamespace(local_name=local_name, rssi=rssi)
+    return device, advertisement
+
+
+class FakeLEDevice:
+    def __init__(self, pairing: FakePairing) -> None:
         self.device_information = SimpleNamespace(pairing=pairing)
-        self.connection_status = connection_status
         self.closed = False
 
     def close(self) -> None:
         self.closed = True
-
-
-class FakeBluetoothDevice:
-    queue: list[Any] = []
-    calls: list[int] = []
-
-    @classmethod
-    async def from_bluetooth_address_async(cls, mac_int: int) -> Any:
-        cls.calls.append(mac_int)
-        if not cls.queue:
-            return None
-        return cls.queue.pop(0)
-
-
-class FakeLEDevice(FakeClassicDevice):
-    pass
 
 
 class FakeBluetoothLEDevice:
@@ -260,123 +298,231 @@ class FakeBluetoothLEDevice:
         return cls.queue.pop(0)
 
 
-def install_fake_winrt(monkeypatch: pytest.MonkeyPatch) -> None:
-    FakeBluetoothDevice.queue = []
-    FakeBluetoothDevice.calls = []
-    FakeBluetoothLEDevice.queue = []
+def install_live_search(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    unpaired: list[Any] | None = None,
+    paired: list[Any] | None = None,
+    ble: list[tuple[Any, Any]] | None = None,
+    classic_error: BaseException | None = None,
+    ble_start_error: BaseException | None = None,
+    ble_devices: list[Any] | None = None,
+) -> tuple[Any, type[FakeBluetoothLEDevice]]:
+    """Install fake WinRT watchers, selector APIs and BleakScanner."""
+
+    created = SimpleNamespace(
+        watchers=[],
+        scanners=[],
+        selectors=[],
+        plan={SELECTOR_UNPAIRED: list(unpaired or []), SELECTOR_PAIRED: list(paired or [])},
+    )
+
+    class FakeWatcher:
+        def __init__(self, selector: str, infos: list[Any]) -> None:
+            self.selector = selector
+            self.infos = infos
+            self.handlers: list[Any] = []
+            self.started = False
+            self.stopped = False
+
+        def add_added(self, handler: Any) -> None:
+            self.handlers.append(handler)
+
+        def start(self) -> None:
+            self.started = True
+            loop = asyncio.get_running_loop()
+            for info in self.infos:
+                loop.call_soon(self._emit, info)
+
+        def _emit(self, info: Any) -> None:
+            if self.stopped:
+                return
+            for handler in self.handlers:
+                handler(self, info)
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class FakeBluetoothDevice:
+        @staticmethod
+        def get_device_selector_from_pairing_state(pairing_state: bool) -> str:
+            selector = SELECTOR_PAIRED if pairing_state else SELECTOR_UNPAIRED
+            created.selectors.append(selector)
+            return selector
+
+        @staticmethod
+        def get_device_selector() -> str:
+            created.selectors.append(SELECTOR_PAIRED)
+            return SELECTOR_PAIRED
+
+    class FakeDeviceInformation:
+        @staticmethod
+        def create_watcher(selector: str, properties: list[str], kind: Any) -> Any:
+            if classic_error is not None:
+                raise classic_error
+            watcher = FakeWatcher(selector, created.plan.get(selector, []))
+            created.watchers.append(watcher)
+            return watcher
+
+    class FakeBleakScanner:
+        def __init__(self, detection_callback: Any = None, scanning_mode: str = "active") -> None:
+            self.callback = detection_callback
+            self.scanning_mode = scanning_mode
+            self.started = False
+            self.stopped = False
+            created.scanners.append(self)
+
+        async def start(self) -> None:
+            if ble_start_error is not None:
+                raise ble_start_error
+            self.started = True
+            loop = asyncio.get_running_loop()
+            for index, (device, advertisement) in enumerate(ble or []):
+                loop.call_later(0.01 * (index + 1), self._emit, device, advertisement)
+
+        def _emit(self, device: Any, advertisement: Any) -> None:
+            if not self.stopped and self.callback is not None:
+                self.callback(device, advertisement)
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    FakeBluetoothLEDevice.queue = list(ble_devices or [])
     FakeBluetoothLEDevice.calls = []
     monkeypatch.setattr(bluetooth_manager, "BluetoothDevice", FakeBluetoothDevice)
-    monkeypatch.setattr(bluetooth_manager, "BluetoothLEDevice", FakeBluetoothLEDevice)
+    monkeypatch.setattr(bluetooth_manager, "DeviceInformation", FakeDeviceInformation)
     monkeypatch.setattr(
         bluetooth_manager,
-        "BluetoothConnectionStatus",
-        SimpleNamespace(CONNECTED=1, DISCONNECTED=0),
+        "DeviceInformationKind",
+        SimpleNamespace(ASSOCIATION_ENDPOINT=5),
     )
+    monkeypatch.setattr(bluetooth_manager, "BluetoothLEDevice", FakeBluetoothLEDevice)
+    monkeypatch.setattr(bluetooth_manager, "BleakScanner", FakeBleakScanner)
+    return created, FakeBluetoothLEDevice
 
 
-def install_fake_bleak(monkeypatch: pytest.MonkeyPatch, results: list[Any]) -> list[dict[str, Any]]:
-    calls: list[dict[str, Any]] = []
+def make_manager(**overrides: Any) -> BluetoothManager:
+    settings: dict[str, Any] = {
+        "lookup_timeout": 0.4,
+        "classic_timeout": 0.5,
+        "ble_timeout": 0.5,
+        "search_timeout": 0.25,
+        "unpair_timeout": 0.25,
+        "pair_retry_delay": 0.0,
+    }
+    settings.update(overrides)
+    return BluetoothManager(**settings)
 
-    async def find_device_by_address(address: str, timeout: float = 10.0) -> Any:
-        calls.append({"address": address, "timeout": timeout})
-        if not results:
-            return None
-        return results.pop(0)
 
-    monkeypatch.setattr(bluetooth_manager, "BleakScanner", SimpleNamespace(find_device_by_address=find_device_by_address))
-    return calls
-
-
-def make_profile(protocol: ConnectionProtocol = ConnectionProtocol.CLASSIC) -> ControllerProfile:
+def make_profile(
+    *,
+    mac: str = MAC2,
+    alias: str = "Mando de prueba",
+    original_name: str = "Wireless Controller",
+    protocol: ConnectionProtocol = ConnectionProtocol.CLASSIC,
+    device_type: DeviceType = DeviceType.DUALSHOCK4,
+) -> ControllerProfile:
     return ControllerProfile(
         id="controller-1",
-        alias="Mando de prueba",
-        mac=MAC2,
-        device_type=DeviceType.DUALSHOCK4,
+        alias=alias,
+        mac=mac,
+        device_type=device_type,
         protocol=protocol,
+        original_name=original_name,
     )
 
 
-def test_pair_classic_success_calls_pair_async_and_closes_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    install_fake_winrt(monkeypatch)
-    pairing = FakePairing(status="PAIRED")
-    device = FakeClassicDevice(pairing)
-    FakeBluetoothDevice.queue = [device]
-    manager = BluetoothManager(state_delay=0.0)
+def test_profile_match_names_uses_original_name_and_alias_but_skips_placeholders() -> None:
+    profile = make_profile(alias="PS4 Azul", original_name="Wireless Controller")
+    assert profile_match_names(profile) == ["Wireless Controller", "PS4 Azul"]
 
-    result = asyncio.run(manager._pair_classic(make_profile()))
+    duplicate = make_profile(alias="wireless-controller!", original_name="Wireless Controller")
+    assert profile_match_names(duplicate) == ["Wireless Controller"]
 
-    assert result.success is True
-    assert pairing.pair_calls == 1
-    assert device.closed is True
-    assert FakeBluetoothDevice.calls == [int(compact(MAC2), 16)]
-    assert result.code == "paired"
+    placeholder = make_profile(alias="Mando Bluetooth", original_name="")
+    assert profile_match_names(placeholder) == []
+
+    alias_only = make_profile(alias="Xbox Wireless Controller", original_name="")
+    assert profile_match_names(alias_only) == ["Xbox Wireless Controller"]
 
 
-def test_pair_classic_already_paired_and_connected_skips_pair_async(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    install_fake_winrt(monkeypatch)
-    pairing = FakePairing(is_paired=True)
-    device = FakeClassicDevice(pairing, connection_status=1)
-    FakeBluetoothDevice.queue = [device]
-    manager = BluetoothManager(state_delay=0.0)
-
-    result = asyncio.run(manager._pair_classic(make_profile()))
-
-    assert result.success is True
-    assert result.code == "already_connected"
-    assert pairing.pair_calls == 0
-    assert device.closed is True
+def test_match_device_identity_by_mac_ignores_separators_and_case() -> None:
+    profile = make_profile(mac="AA:BB:CC:DD:EE:05", original_name="Wireless Controller")
+    assert match_device_identity(profile, name="Otro Nombre", mac="aa-bb-cc-dd-ee-05") == (
+        "mac",
+        "AA:BB:CC:DD:EE:05",
+    )
+    assert match_device_identity(profile, name="Otro Nombre", mac="aabbccddee05") == (
+        "mac",
+        "AA:BB:CC:DD:EE:05",
+    )
 
 
-def test_pair_classic_stale_pairing_reports_actionable_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    pairing = FakePairing(is_paired=True)
-    device = FakeClassicDevice(pairing, connection_status=0)
-    FakeBluetoothDevice.queue = [device]
-    manager = BluetoothManager(state_delay=0.0)
-
-    result = asyncio.run(manager._pair_classic(make_profile()))
-
-    assert result.success is False
-    assert result.code == "stale_pairing"
-    assert "Solo limpiar caché" in result.message
-    assert pairing.pair_calls == 0
-    assert device.closed is True
-
-
-def test_pair_classic_not_found_and_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    manager = BluetoothManager(state_delay=0.0)
-
-    result = asyncio.run(manager._pair_classic(make_profile()))
-    assert result.success is False and result.code == "not_found"
-    assert "No se encontró" in result.message
-
-    pairing = FakePairing(exc=OSError("Bluetooth está desactivado"))
-    FakeBluetoothDevice.queue = [FakeClassicDevice(pairing)]
-    result = asyncio.run(manager._pair_classic(make_profile()))
-    assert result.success is False and result.code == "exception"
-    assert "Bluetooth está desactivado" in result.message
+def test_match_device_identity_by_name_with_rotated_mac() -> None:
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        alias="Temu Pro",
+        device_type=DeviceType.HYBRID,
+        protocol=ConnectionProtocol.AUTO,
+    )
+    rotated_mac = "AA:BB:CC:DD:EE:99"
+    assert match_device_identity(profile, name="GAMEPAD-PRO", mac=rotated_mac) == (
+        "name",
+        "Gamepad Pro",
+    )
+    assert match_device_identity(profile, name="Pro Controller", mac=rotated_mac) is None
+    assert match_device_identity(profile, name="Wireless Controller", mac=rotated_mac) is None
 
 
-def test_pair_classic_timeout_and_failure_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    manager = BluetoothManager(classic_timeout=0.03, state_delay=0.0)
-    pairing = FakePairing(delay=0.2)
-    FakeBluetoothDevice.queue = [FakeClassicDevice(pairing)]
-    result = asyncio.run(manager._pair_classic(make_profile()))
-    assert result.success is False and result.code == "pair_timeout"
-    assert "tiempo de espera" in result.message
+def test_candidate_from_watcher_info_prefers_mac_and_keeps_device_information() -> None:
+    profile = make_profile(mac=MAC2, original_name="Wireless Controller")
+    pairing = FakePairing()
+    info = make_watcher_info("Otro Nombre", MAC2, pairing=pairing)
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+    assert candidate.matched_by == "mac"
+    assert candidate.mac == MAC2
+    assert candidate.transport == "classic"
+    assert candidate.device_info is info
 
-    pairing = FakePairing(status="AUTHENTICATION_TIMEOUT")
-    FakeBluetoothDevice.queue = [FakeClassicDevice(pairing)]
-    result = asyncio.run(manager._pair_classic(make_profile()))
-    assert result.success is False and result.code == "authentication_timeout"
-    assert "no respondió a tiempo" in result.message
+
+def test_candidate_from_watcher_info_matches_by_name_when_mac_rotated() -> None:
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        device_type=DeviceType.HYBRID,
+        protocol=ConnectionProtocol.AUTO,
+    )
+    info = make_watcher_info("gamepad pro", "AA:BB:CC:DD:EE:99", paired=True)
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+    assert candidate.matched_by == "name"
+    assert candidate.matched_value == "Gamepad Pro"
+    assert candidate.mac == "AA:BB:CC:DD:EE:99"
+    assert candidate.paired is True
+    assert candidate.match_description == "nombre «Gamepad Pro»"
+
+
+def test_candidate_from_ble_detection_matches_mac_or_rotated_name() -> None:
+    profile = make_profile(mac="AA:BB:CC:DD:EE:05", original_name="Gamepad Pro")
+    device, adv = make_ble_detection("Otro", "aa-bb-cc-dd-ee-05")
+    candidate = _candidate_from_ble_detection(profile, device, adv)
+    assert candidate is not None
+    assert candidate.matched_by == "mac"
+    assert candidate.mac == "AA:BB:CC:DD:EE:05"
+    assert candidate.transport == "ble"
+    assert candidate.rssi == -58
+
+    rotated_device, rotated_adv = make_ble_detection("Gamepad Pro", "AA:BB:CC:DD:EE:77", rssi=-63)
+    rotated = _candidate_from_ble_detection(profile, rotated_device, rotated_adv)
+    assert rotated is not None
+    assert rotated.matched_by == "name"
+    assert rotated.matched_value == "Gamepad Pro"
+    assert rotated.mac == "AA:BB:CC:DD:EE:77"
+
+    unmatched_device, unmatched_adv = make_ble_detection("Smartwatch", "11:22:33:44:55:66")
+    assert _candidate_from_ble_detection(profile, unmatched_device, unmatched_adv) is None
 
 
 @pytest.mark.parametrize(
@@ -386,6 +532,7 @@ def test_pair_classic_timeout_and_failure_statuses(monkeypatch: pytest.MonkeyPat
         ("ALREADY_PAIRED", True, "ya estaba emparejado"),
         ("CONNECTION_REJECTED", False, "rechazó la conexión"),
         ("ACCESS_DENIED", False, "administrador"),
+        ("AUTHENTICATION_TIMEOUT", False, "no respondió a tiempo"),
         ("NO_SUPPORTED_PROFILES", False, "perfil HID"),
         ("SOMETHING_NEW", False, "SOMETHING_NEW"),
     ],
@@ -396,43 +543,259 @@ def test_pair_status_message_mapping(status: str, expected_success: bool, fragme
     assert fragment in result.message
 
 
-def test_pair_ble_not_advertising(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    scan_calls = install_fake_bleak(monkeypatch, [])
-    manager = BluetoothManager(advertisement_timeout=0.05, state_delay=0.0)
-    profile = make_profile(ConnectionProtocol.BLE)
-
-    result = asyncio.run(manager._pair_ble(profile))
-
-    assert result.success is False and result.code == "not_advertising"
-    assert "BLE" in result.message
-    assert len(scan_calls) == 1 and scan_calls[0]["address"] == MAC2
-
-
-def test_pair_ble_scans_then_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    scan_calls = install_fake_bleak(monkeypatch, [SimpleNamespace(address=MAC2)])
+def test_classic_live_search_matches_by_mac_and_pairs_through_device_information(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pairing = FakePairing(status="PAIRED")
-    device = FakeLEDevice(pairing)
-    FakeBluetoothLEDevice.queue = [None, device]
-    manager = BluetoothManager(advertisement_timeout=0.5, state_delay=0.0)
+    info = make_watcher_info("Otro Nombre", MAC2, pairing=pairing)
+    created, fake_ledevice = install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2, original_name="Wireless Controller")
+    statuses: list[ConnectionStatus] = []
 
-    result = asyncio.run(manager._pair_ble(make_profile(ConnectionProtocol.BLE)))
+    result = asyncio.run(
+        make_manager()._search_and_pair(profile, ("classic",), statuses.append)
+    )
 
     assert result.success is True
+    assert result.code == "paired"
+    assert result.transport == "classic"
+    assert result.matched_by == "mac"
+    assert result.matched_value == MAC2
     assert pairing.pair_calls == 1
-    assert device.closed is True
-    assert len(scan_calls) == 1
-    assert len(FakeBluetoothLEDevice.calls) == 2
+    assert pairing.unpair_calls == 0
+    assert fake_ledevice.calls == []
+    assert created.selectors == [SELECTOR_UNPAIRED, SELECTOR_PAIRED]
+    assert len(created.watchers) == 2
+    assert all(watcher.started and watcher.stopped for watcher in created.watchers)
+    assert created.scanners == []
+    assert [status.state for status in statuses] == [
+        ConnectionState.SEARCHING,
+        ConnectionState.PAIRING,
+    ]
+    assert statuses[0].state.label == "Buscando mando en pairing..."
+    assert "encontrado por MAC" in statuses[1].detail
+    assert "Classic HID" in statuses[1].detail
 
 
-def test_pair_ble_found_but_cannot_open(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_fake_winrt(monkeypatch)
-    install_fake_bleak(monkeypatch, [SimpleNamespace(address=MAC2)])
-    FakeBluetoothLEDevice.queue = [None, None]
-    manager = BluetoothManager(advertisement_timeout=0.05, state_delay=0.0)
-    result = asyncio.run(manager._pair_ble(make_profile(ConnectionProtocol.BLE)))
-    assert result.success is False and result.code == "open_failed"
+def test_classic_live_search_uses_paired_selector_and_matches_rotated_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pairing = FakePairing(status="PAIRED")
+    rotated_mac = "AA:BB:CC:DD:EE:99"
+    info = make_watcher_info("gamepad-pro", rotated_mac, pairing=pairing)
+    created, _ = install_live_search(monkeypatch, paired=[info])
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        alias="Temu Pro",
+        device_type=DeviceType.HYBRID,
+        protocol=ConnectionProtocol.AUTO,
+    )
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(
+        make_manager()._search_and_pair(profile, ("classic",), statuses.append)
+    )
+
+    assert result.success is True
+    assert result.transport == "classic"
+    assert result.matched_by == "name"
+    assert result.matched_value == "Gamepad Pro"
+    assert result.candidate_mac == rotated_mac
+    assert pairing.pair_calls == 1
+    assert created.selectors == [SELECTOR_UNPAIRED, SELECTOR_PAIRED]
+    assert len(created.watchers) == 2
+    assert all(watcher.stopped for watcher in created.watchers)
+    assert "encontrado por nombre «Gamepad Pro»" in statuses[1].detail
+    assert "vía Classic HID" in statuses[1].detail
+
+
+def test_pair_candidate_unpairs_again_when_ghost_still_paired(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(is_paired=True, status="PAIRED")
+    info = make_watcher_info("Wireless Controller", MAC2, pairing=pairing)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2)
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+
+    assert result.success is True
+    assert pairing.log == ["unpair", "pair"]
+    assert pairing.is_paired is False
+
+
+def test_pair_candidate_unpair_failure_still_attempts_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(is_paired=True, unpair_exc=RuntimeError("unpair refused"), status="PAIRED")
+    info = make_watcher_info("Wireless Controller", MAC2, pairing=pairing)
+    install_live_search(monkeypatch, unpaired=[info])
+    profile = make_profile(mac=MAC2)
+    candidate = _candidate_from_watcher_info(profile, info)
+    assert candidate is not None
+
+    result = asyncio.run(make_manager()._pair_candidate(profile, candidate))
+
+    assert result.success is True
+    assert pairing.unpair_calls == 1 and pairing.pair_calls == 1
+
+
+def test_classic_live_search_timeout_reports_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    created, _ = install_live_search(monkeypatch)
+    profile = make_profile(mac=MAC2, protocol=ConnectionProtocol.CLASSIC)
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(
+        make_manager(search_timeout=0.08)._search_and_pair(profile, ("classic",), statuses.append)
+    )
+
+    assert result.success is False
+    assert result.code == "not_found"
+    assert result.transport == ""
+    assert result.searched_transports == ("classic",)
+    assert "No se detectó" in result.message
+    assert "Classic HID" in result.message
+    assert [status.state for status in statuses] == [ConnectionState.SEARCHING]
+    assert len(created.watchers) == 2 and all(watcher.stopped for watcher in created.watchers)
+
+
+def test_auto_live_search_runs_classic_and_ble_in_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(status="PAIRED")
+    ble_device = FakeLEDevice(pairing)
+    detection = make_ble_detection("Gamepad Pro", "AA:BB:CC:DD:EE:77", rssi=-52)
+    created, fake_ledevice = install_live_search(monkeypatch, ble=[detection], ble_devices=[ble_device])
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.AUTO,
+        device_type=DeviceType.HYBRID,
+    )
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(
+        make_manager()._search_and_pair(profile, ("classic", "ble"), statuses.append)
+    )
+
+    assert result.success is True
+    assert result.transport == "ble"
+    assert result.matched_by == "name"
+    assert result.candidate_mac == "AA:BB:CC:DD:EE:77"
+    assert pairing.pair_calls == 1
+    assert ble_device.closed is True
+    assert len(created.watchers) == 2 and all(watcher.stopped for watcher in created.watchers)
+    assert len(created.scanners) == 1
+    scanner = created.scanners[0]
+    assert scanner.started and scanner.stopped and scanner.scanning_mode == "active"
+    assert fake_ledevice.calls == [int("AABBCCDDEE77", 16)]
+    assert [status.state for status in statuses] == [
+        ConnectionState.SEARCHING,
+        ConnectionState.PAIRING,
+    ]
+    assert "encontrado por nombre «Gamepad Pro»" in statuses[1].detail
+    assert "vía BLE" in statuses[1].detail
+    assert "AABBCCDDEE77" not in statuses[1].detail  # formatted with colons only
+
+
+def test_ble_live_search_pairs_by_mac_even_without_a_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    pairing = FakePairing(status="PAIRED")
+    ble_device = FakeLEDevice(pairing)
+    detection = make_ble_detection(None, "AA:BB:CC:DD:EE:05", local_name=None)
+    created, fake_ledevice = install_live_search(monkeypatch, ble=[detection], ble_devices=[ble_device])
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.BLE,
+        device_type=DeviceType.HYBRID,
+    )
+    statuses: list[ConnectionStatus] = []
+
+    result = asyncio.run(make_manager()._search_and_pair(profile, ("ble",), statuses.append))
+
+    assert result.success is True
+    assert result.transport == "ble"
+    assert result.matched_by == "mac"
+    assert result.candidate_mac == "AA:BB:CC:DD:EE:05"
+    assert fake_ledevice.calls == [int("AABBCCDDEE05", 16)]
+    assert created.watchers == []
+    assert len(created.scanners) == 1 and created.scanners[0].stopped
+    assert "encontrado por MAC vía BLE" in statuses[1].detail
+
+
+def test_ble_live_search_reports_open_failure_and_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    detection = make_ble_detection("Gamepad Pro", "AA:BB:CC:DD:EE:77")
+    _, fake_ledevice = install_live_search(monkeypatch, ble=[detection], ble_devices=[])
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.BLE,
+        device_type=DeviceType.HYBRID,
+    )
+
+    failed_open = asyncio.run(
+        make_manager(pair_retry_delay=0.0)._search_and_pair(profile, ("ble",), None)
+    )
+    assert failed_open.success is False
+    assert failed_open.code == "open_failed"
+    assert failed_open.transport == "ble"
+    assert failed_open.matched_by == "name"
+    assert len(fake_ledevice.calls) == 3
+    assert "no pudo abrirlo" in failed_open.message
+
+    # Device opens, but pair_async never answers within ble_timeout.
+    slow_pairing = FakePairing(delay=0.2, status="PAIRED")
+    slow_device = FakeLEDevice(slow_pairing)
+    install_live_search(monkeypatch, ble=[detection], ble_devices=[slow_device])
+    timed_out = asyncio.run(
+        make_manager(ble_timeout=0.03)._search_and_pair(profile, ("ble",), None)
+    )
+    assert timed_out.success is False
+    assert timed_out.code == "pair_timeout"
+    assert timed_out.transport == "ble"
+    assert "tiempo de espera" in timed_out.message
+    assert slow_device.closed is True
+
+
+def test_ble_live_search_timeout_without_detections(monkeypatch: pytest.MonkeyPatch) -> None:
+    created, fake_ledevice = install_live_search(monkeypatch)
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.BLE,
+        device_type=DeviceType.HYBRID,
+    )
+
+    result = asyncio.run(
+        make_manager(search_timeout=0.08)._search_and_pair(profile, ("ble",), None)
+    )
+
+    assert result.success is False and result.code == "not_found"
+    assert result.searched_transports == ("ble",)
+    assert "BLE" in result.message
+    assert fake_ledevice.calls == []
+    assert len(created.scanners) == 1 and created.scanners[0].stopped
+
+
+def test_live_search_raises_when_all_scanners_fail_to_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_live_search(
+        monkeypatch,
+        classic_error=RuntimeError("watcher roto"),
+        ble_start_error=RuntimeError("radio BLE ocupada"),
+    )
+    profile = make_profile(
+        mac="AA:BB:CC:DD:EE:05",
+        original_name="Gamepad Pro",
+        protocol=ConnectionProtocol.AUTO,
+        device_type=DeviceType.HYBRID,
+    )
+
+    result = asyncio.run(
+        make_manager(search_timeout=0.5)._search_and_pair(profile, ("classic", "ble"), None)
+    )
+
+    assert result.success is False
+    assert result.code == "search_error"
+    assert "Classic HID + BLE" in result.message
+    assert "watcher roto" in result.detail
+    assert "radio BLE ocupada" in result.detail
 
 
 # --------------------------------------------------------------------------
@@ -440,50 +803,149 @@ def test_pair_ble_found_but_cannot_open(monkeypatch: pytest.MonkeyPatch) -> None
 # --------------------------------------------------------------------------
 
 
-def make_cleanup(
+def make_cache(
     *,
     removed: int = 1,
     failed: int = 0,
     elevated: bool = True,
     mac: str = MAC2,
-) -> CleanupResult:
-    nodes = [PnpNode(instance_id=f"BTHENUM\\DEV_{compact(mac)}\\{index}") for index in range(removed + failed)]
-    result = CleanupResult(mac=mac, display_name="Mando de prueba", nodes_found=nodes, elevated=elevated)
-    result.removed = nodes[:removed]
+    unpaired: tuple[str, ...] = ("classic",),
+) -> CacheCleanResult:
+    nodes = [
+        PnpNode(instance_id=f"BTHENUM\\DEV_{compact(mac)}\\{index}")
+        for index in range(removed + failed)
+    ]
+    cleanup = CleanupResult(mac=mac, display_name="Mando de prueba", nodes_found=nodes, elevated=elevated)
+    cleanup.removed = nodes[:removed]
     if failed:
-        result.nodes_found = nodes
-        result.failed = [(node, "pnputil devolvió el código 5.") for node in nodes[removed:]]
-    return result
+        cleanup.failed = [(node, "pnputil devolvió el código 5.") for node in nodes[removed:]]
+    return CacheCleanResult(
+        mac=mac,
+        display_name="Mando de prueba",
+        unpair=UnpairResult(mac=mac, unpaired=list(unpaired)),
+        cleanup=cleanup,
+    )
 
 
-def patch_cleanup(monkeypatch: pytest.MonkeyPatch, factory: Any) -> list[tuple[str, str]]:
-    calls: list[tuple[str, str]] = []
+def patch_cache(monkeypatch: pytest.MonkeyPatch, factory: Any) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
 
-    def fake_remove(mac: str, name: str = "", *, timeout: float = 30.0, dry_run: bool = False) -> CleanupResult:
-        calls.append((mac, name))
+    async def fake_clean(
+        mac: str,
+        name: str = "",
+        *,
+        dry_run: bool = False,
+        timeout: float = 30.0,
+        unpair_timeout: float = 6.0,
+    ) -> CacheCleanResult:
+        calls.append(
+            {
+                "mac": mac,
+                "name": name,
+                "dry_run": dry_run,
+                "timeout": timeout,
+                "unpair_timeout": unpair_timeout,
+            }
+        )
         return factory(mac, name)
 
-    monkeypatch.setattr(pnp_cleaner, "remove_device", fake_remove)
+    monkeypatch.setattr(pnp_cleaner, "clean_bluetooth_cache", fake_clean)
     return calls
+
+
+def make_search_fake(
+    calls: list[tuple[str, ...]],
+    results: list[bluetooth_manager.PairAttemptResult],
+) -> Any:
+    pending = list(results)
+
+    async def fake_search(
+        _self: Any,
+        profile: ControllerProfile,
+        transports: Sequence[str],
+        on_progress: Any,
+    ) -> Any:
+        searched = tuple(transports)
+        calls.append(searched)
+        result = pending.pop(0)
+        if on_progress is not None:
+            bluetooth_manager._notify(
+                on_progress,
+                ConnectionState.SEARCHING,
+                "Buscando mando en pairing...",
+                "Buscando…",
+            )
+            if result.transport:
+                bluetooth_manager._notify(
+                    on_progress,
+                    ConnectionState.PAIRING,
+                    "Emparejando...",
+                    "Emparejando…",
+                )
+        if not result.searched_transports:
+            result.searched_transports = searched
+        return result
+
+    return fake_search
+
+
+def success_attempt(
+    transport: str,
+    *,
+    matched_by: str = "mac",
+    matched_value: str = MAC2,
+    message: str = "Emparejamiento completado.",
+) -> bluetooth_manager.PairAttemptResult:
+    return bluetooth_manager.PairAttemptResult(
+        True,
+        message,
+        code="paired",
+        transport=transport,
+        matched_by=matched_by,
+        matched_value=matched_value,
+    )
+
+
+def failure_attempt(
+    transport: str,
+    message: str,
+    *,
+    code: str = "not_found",
+    detail: str = "",
+    matched_by: str = "",
+    matched_value: str = "",
+) -> bluetooth_manager.PairAttemptResult:
+    return bluetooth_manager.PairAttemptResult(
+        False,
+        message,
+        detail=detail,
+        code=code,
+        transport=transport,
+        matched_by=matched_by,
+        matched_value=matched_value,
+    )
 
 
 def test_reconnect_classic_happy_path_emits_progress_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup())
-    calls: list[str] = []
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("classic")
-        return bluetooth_manager.PairAttemptResult(True, "Emparejamiento completado.", code="paired")
-
-    async def fake_ble(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("ble")
-        return bluetooth_manager.PairAttemptResult(True, "ble", code="paired")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    monkeypatch.setattr(manager, "_pair_ble", fake_ble)
+    cleanup_calls = patch_cache(monkeypatch, lambda mac, name: make_cache(removed=1))
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [
+                success_attempt(
+                    "classic",
+                    matched_by="name",
+                    matched_value="Wireless Controller",
+                )
+            ],
+        ),
+    )
+    manager = make_manager()
     statuses: list[ConnectionStatus] = []
 
     outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append))
@@ -492,232 +954,306 @@ def test_reconnect_classic_happy_path_emits_progress_in_order(
     assert outcome.state is ConnectionState.CONNECTED
     assert outcome.method == "classic"
     assert outcome.removed_nodes == 1
-    assert calls == ["classic"]
+    assert "encontrado por nombre «Wireless Controller»" in outcome.message
+    assert "conectado por Classic HID" in outcome.message
+    assert "Emparejamiento nativo eliminado en Windows (Classic HID)" in outcome.detail
+    assert "encontrado por nombre «Wireless Controller» vía Classic HID y conectado" in outcome.detail
+    assert search_calls == [("classic",)]
+    assert cleanup_calls[0]["unpair_timeout"] == manager._unpair_timeout
     assert [status.state for status in statuses] == [
         ConnectionState.CLEANING,
-        ConnectionState.WAITING,
+        ConnectionState.SEARCHING,
         ConnectionState.PAIRING,
         ConnectionState.CONNECTED,
     ]
-    assert "1 nodo(s) BTHENUM/BTHLE eliminado(s)" in statuses[1].detail
-    assert "Classic HID" in statuses[2].detail
-    assert "conectado por Classic HID" in statuses[3].detail
+    assert "Desemparejando" in statuses[0].detail
+    assert statuses[1].state.label == "Buscando mando en pairing..."
 
 
-def test_reconnect_auto_falls_back_to_ble(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=2))
-    calls: list[str] = []
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("classic")
-        return bluetooth_manager.PairAttemptResult(False, "No se encontró el mando por Bluetooth Classic.", code="not_found")
-
-    async def fake_ble(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("ble")
-        return bluetooth_manager.PairAttemptResult(True, "Emparejamiento completado.", code="paired")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    monkeypatch.setattr(manager, "_pair_ble", fake_ble)
+def test_reconnect_auto_falls_back_to_the_other_radio(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache(removed=2, unpaired=("classic", "ble")))
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [
+                failure_attempt(
+                    "classic",
+                    "El emparejamiento Classic HID agotó el tiempo de espera.",
+                    code="pair_timeout",
+                    matched_by="mac",
+                    matched_value=MAC2,
+                ),
+                success_attempt(
+                    "ble",
+                    matched_by="name",
+                    matched_value="Gamepad Pro",
+                ),
+            ],
+        ),
+    )
+    manager = make_manager()
+    profile = make_profile(protocol=ConnectionProtocol.AUTO, device_type=DeviceType.HYBRID)
     statuses: list[ConnectionStatus] = []
-    profile = make_profile(ConnectionProtocol.AUTO)
-    profile.device_type = DeviceType.HYBRID
 
     outcome = asyncio.run(manager.reconnect(profile, on_progress=statuses.append))
 
     assert outcome.success is True
     assert outcome.method == "ble"
-    assert calls == ["classic", "ble"]
-    states = [status.state for status in statuses]
-    assert states == [
+    assert outcome.removed_nodes == 2
+    assert search_calls == [("classic", "ble"), ("ble",)]
+    assert "encontrado por nombre «Gamepad Pro»" in outcome.message
+    assert "vía BLE" in outcome.detail
+    assert [status.state for status in statuses] == [
         ConnectionState.CLEANING,
-        ConnectionState.WAITING,
+        ConnectionState.SEARCHING,
         ConnectionState.PAIRING,
-        ConnectionState.WAITING,
+        ConnectionState.SEARCHING,
         ConnectionState.PAIRING,
         ConnectionState.CONNECTED,
     ]
-    assert "Classic HID no respondió" in statuses[3].detail
-    assert "Bluetooth Low Energy" in statuses[3].detail
-    assert "conectado por BLE" in statuses[5].detail
 
 
-def test_reconnect_ble_only_never_calls_classic(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=0, failed=0, elevated=False))
-    calls: list[str] = []
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("classic")
-        raise AssertionError("classic should not be called for a BLE profile")
-
-    async def fake_ble(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("ble")
-        return bluetooth_manager.PairAttemptResult(True, "Emparejamiento completado.")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    monkeypatch.setattr(manager, "_pair_ble", fake_ble)
-    statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(
-        manager.reconnect(make_profile(ConnectionProtocol.BLE), on_progress=statuses.append)
+def test_reconnect_auto_first_ble_falls_back_to_classic(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache())
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [
+                failure_attempt("ble", "Falló BLE.", matched_by="name", matched_value="Gamepad Pro"),
+                success_attempt("classic", matched_by="name", matched_value="Gamepad Pro"),
+            ],
+        ),
     )
-    assert outcome.success is True and outcome.method == "ble" and outcome.removed_nodes == 0
-    assert calls == ["ble"]
-    assert "No se encontraron nodos PnP fantasma" in statuses[1].detail
+    profile = make_profile(protocol=ConnectionProtocol.AUTO, device_type=DeviceType.HYBRID)
+    outcome = asyncio.run(make_manager().reconnect(profile))
+    assert outcome.success is True and outcome.method == "classic"
+    assert search_calls == [("classic", "ble"), ("classic",)]
+
+
+def test_reconnect_auto_not_found_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache())
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [failure_attempt("", "No se detectó «Mando de prueba» en modo pairing por Classic HID + BLE en 14 s.")],
+        ),
+    )
+    profile = make_profile(protocol=ConnectionProtocol.AUTO, device_type=DeviceType.HYBRID)
+    statuses: list[ConnectionStatus] = []
+    outcome = asyncio.run(make_manager().reconnect(profile, on_progress=statuses.append))
+    assert outcome.success is False
+    assert outcome.message == "No se pudo reconectar «Mando de prueba» por Classic ni por BLE."
+    assert "Classic HID + BLE: No se detectó" in outcome.detail
+    assert search_calls == [("classic", "ble")]
+    assert [status.state for status in statuses] == [
+        ConnectionState.CLEANING,
+        ConnectionState.SEARCHING,
+        ConnectionState.ERROR,
+    ]
 
 
 def test_reconnect_auto_reports_both_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup())
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        return bluetooth_manager.PairAttemptResult(False, "Falló Classic.", detail="st=FAILED")
-
-    async def fake_ble(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        return bluetooth_manager.PairAttemptResult(False, "Falló BLE.", detail="no advertising")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    monkeypatch.setattr(manager, "_pair_ble", fake_ble)
+    patch_cache(monkeypatch, lambda mac, name: make_cache())
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [
+                failure_attempt(
+                    "classic",
+                    "Falló Classic.",
+                    detail="st=FAILED",
+                    matched_by="name",
+                    matched_value="Gamepad Pro",
+                ),
+                failure_attempt("", "No se detectó por BLE en 14 s."),
+            ],
+        ),
+    )
+    profile = make_profile(protocol=ConnectionProtocol.AUTO, device_type=DeviceType.HYBRID)
     statuses: list[ConnectionStatus] = []
-    profile = make_profile(ConnectionProtocol.AUTO)
-
-    outcome = asyncio.run(manager.reconnect(profile, on_progress=statuses.append))
-
+    outcome = asyncio.run(make_manager().reconnect(profile, on_progress=statuses.append))
     assert outcome.success is False
     assert outcome.state is ConnectionState.ERROR
     assert "por Classic ni por BLE" in outcome.message
     assert "Classic HID: Falló Classic." in outcome.detail
-    assert "BLE: Falló BLE." in outcome.detail
+    assert "BLE: No se detectó por BLE en 14 s." in outcome.detail
     assert statuses[-1].state is ConnectionState.ERROR
-    assert "Falló Classic." in statuses[-1].detail
+    assert search_calls == [("classic", "ble"), ("ble",)]
 
 
-def test_reconnect_single_transport_failure_does_not_try_ble(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup())
-    calls: list[str] = []
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("classic")
-        return bluetooth_manager.PairAttemptResult(False, "Falló Classic.")
-
-    async def fake_ble(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("ble")
-        return bluetooth_manager.PairAttemptResult(True, "ok")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    monkeypatch.setattr(manager, "_pair_ble", fake_ble)
+def test_reconnect_single_transport_failure_does_not_try_other_radio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache())
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(search_calls, [failure_attempt("classic", "Falló Classic.", code="pair_timeout")]),
+    )
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(ConnectionProtocol.CLASSIC), on_progress=statuses.append))
+    outcome = asyncio.run(
+        make_manager().reconnect(
+            make_profile(protocol=ConnectionProtocol.CLASSIC), on_progress=statuses.append
+        )
+    )
     assert outcome.success is False
-    assert calls == ["classic"]
-    assert [s.state for s in statuses] == [
+    assert outcome.message == "No se pudo reconectar «Mando de prueba» por Classic HID."
+    assert search_calls == [("classic",)]
+    assert [status.state for status in statuses] == [
         ConnectionState.CLEANING,
-        ConnectionState.WAITING,
+        ConnectionState.SEARCHING,
         ConnectionState.PAIRING,
         ConnectionState.ERROR,
     ]
 
 
-def test_reconnect_without_admin_stops_before_pairing(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=0, failed=1, elevated=False))
-    calls: list[str] = []
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        calls.append("classic")
-        return bluetooth_manager.PairAttemptResult(True, "unexpected")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
+def test_reconnect_ble_only_uses_only_ble(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache(removed=0, elevated=False, unpaired=()))
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(
+            search_calls,
+            [success_attempt("ble", matched_by="mac", matched_value=MAC2)],
+        ),
+    )
+    profile = make_profile(protocol=ConnectionProtocol.BLE, device_type=DeviceType.HYBRID)
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append))
+    outcome = asyncio.run(make_manager().reconnect(profile, on_progress=statuses.append))
+    assert outcome.success is True and outcome.method == "ble" and outcome.removed_nodes == 0
+    assert search_calls == [("ble",)]
+    assert "Sin emparejamiento activo en Windows" in statuses[3].detail
+    assert "No se encontraron nodos PnP fantasma" in statuses[3].detail
+
+
+def test_reconnect_without_admin_stops_before_live_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache(removed=0, failed=1, elevated=False, unpaired=()))
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(search_calls, [success_attempt("classic")]),
+    )
+    statuses: list[ConnectionStatus] = []
+    outcome = asyncio.run(make_manager().reconnect(make_profile(), on_progress=statuses.append))
 
     assert outcome.success is False
     assert "administrador" in outcome.message
     assert "pnputil /remove-device" in outcome.detail
-    assert calls == []
-    assert [s.state for s in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
+    assert search_calls == []
+    assert [status.state for status in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
 
 
 def test_reconnect_handles_cleanup_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(mac: str, name: str = "", *, timeout: float = 30.0, dry_run: bool = False) -> CleanupResult:
+    async def boom(
+        mac: str,
+        name: str = "",
+        *,
+        dry_run: bool = False,
+        timeout: float = 30.0,
+        unpair_timeout: float = 6.0,
+    ) -> CacheCleanResult:
         raise PnpCleanerError("PowerShell no disponible")
 
-    monkeypatch.setattr(pnp_cleaner, "remove_device", boom)
-    manager = BluetoothManager(state_delay=0.0)
+    monkeypatch.setattr(pnp_cleaner, "clean_bluetooth_cache", boom)
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append))
+    outcome = asyncio.run(make_manager().reconnect(make_profile(), on_progress=statuses.append))
     assert outcome.success is False
     assert "No se pudo consultar la caché PnP" in outcome.message
     assert "PowerShell no disponible" in outcome.detail
-    assert [s.state for s in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
+    assert [status.state for status in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
 
 
-def test_reconnect_partial_cleanup_still_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=1, failed=1, elevated=True))
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        return bluetooth_manager.PairAttemptResult(True, "Emparejamiento completado.")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
-    outcome = asyncio.run(manager.reconnect(make_profile()))
+def test_reconnect_partial_cleanup_still_searches_and_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_cache(monkeypatch, lambda mac, name: make_cache(removed=1, failed=1))
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(search_calls, [success_attempt("classic")]),
+    )
+    outcome = asyncio.run(make_manager().reconnect(make_profile()))
     assert outcome.success is True
     assert "Avisos de limpieza" in outcome.detail
     assert outcome.removed_nodes == 1
+    assert search_calls == [("classic",)]
 
 
-def test_clean_only_emits_ready_and_never_pairs(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=2))
-
-    async def fail_pair(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        raise AssertionError("clean_only must not pair")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fail_pair)
-    monkeypatch.setattr(manager, "_pair_ble", fail_pair)
+def test_clean_only_unpairs_cleans_and_never_searches(monkeypatch: pytest.MonkeyPatch) -> None:
+    cleanup_calls = patch_cache(
+        monkeypatch,
+        lambda mac, name: make_cache(removed=2, unpaired=("classic", "ble")),
+    )
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(search_calls, [success_attempt("classic")]),
+    )
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append, clean_only=True))
+    outcome = asyncio.run(
+        make_manager().reconnect(make_profile(), on_progress=statuses.append, clean_only=True)
+    )
     assert outcome.success is True
     assert outcome.clean_only is True
     assert outcome.state is ConnectionState.READY
     assert outcome.removed_nodes == 2
-    assert [s.state for s in statuses] == [ConnectionState.CLEANING, ConnectionState.READY]
+    assert search_calls == []
+    assert len(cleanup_calls) == 1
+    assert [status.state for status in statuses] == [ConnectionState.CLEANING, ConnectionState.READY]
+    assert "Emparejamiento nativo eliminado en Windows (Classic HID y BLE)" in statuses[1].detail
     assert "2 nodo(s) BTHENUM/BTHLE eliminado(s)" in statuses[1].detail
+    assert "La caché está lista" in statuses[1].detail
 
 
 def test_clean_only_requires_admin(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup(removed=0, failed=1, elevated=False))
-    manager = BluetoothManager(state_delay=0.0)
+    patch_cache(monkeypatch, lambda mac, name: make_cache(removed=0, failed=1, elevated=False, unpaired=()))
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append, clean_only=True))
+    outcome = asyncio.run(
+        make_manager().reconnect(make_profile(), on_progress=statuses.append, clean_only=True)
+    )
     assert outcome.success is False
     assert "administrador" in outcome.message
-    assert [s.state for s in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
+    assert [status.state for status in statuses] == [ConnectionState.CLEANING, ConnectionState.ERROR]
 
 
 def test_progress_callback_exception_does_not_abort(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch_cleanup(monkeypatch, lambda mac, name: make_cleanup())
-
-    async def fake_classic(profile: ControllerProfile) -> bluetooth_manager.PairAttemptResult:
-        return bluetooth_manager.PairAttemptResult(True, "ok")
-
-    manager = BluetoothManager(state_delay=0.0)
-    monkeypatch.setattr(manager, "_pair_classic", fake_classic)
+    patch_cache(monkeypatch, lambda mac, name: make_cache())
+    search_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        BluetoothManager,
+        "_search_and_pair",
+        make_search_fake(search_calls, [success_attempt("classic")]),
+    )
 
     def exploding_callback(status: ConnectionStatus) -> None:
         raise RuntimeError("UI callback failure")
 
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=exploding_callback))
+    outcome = asyncio.run(make_manager().reconnect(make_profile(), on_progress=exploding_callback))
     assert outcome.success is True
 
 
 def test_reconnect_unavailable_winsdk_emits_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bluetooth_manager, "_WINSDK_IMPORT_ERROR", ImportError("no winsdk"))
     monkeypatch.setattr(bluetooth_manager, "BluetoothDevice", None)
-    manager = BluetoothManager(state_delay=0.0)
     statuses: list[ConnectionStatus] = []
-    outcome = asyncio.run(manager.reconnect(make_profile(), on_progress=statuses.append))
+    outcome = asyncio.run(make_manager().reconnect(make_profile(), on_progress=statuses.append))
     assert outcome.success is False
-    assert [s.state for s in statuses] == [ConnectionState.ERROR]
+    assert [status.state for status in statuses] == [ConnectionState.ERROR]
     assert "winsdk" in outcome.detail

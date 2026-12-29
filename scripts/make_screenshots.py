@@ -193,8 +193,9 @@ def make_main_screenshot(raw_dir: Path, app: QApplication) -> Path:
         ConnectionStatus(
             ConnectionState.CONNECTED,
             "Conectado",
+            "Emparejamiento nativo eliminado en Windows (Classic HID) para PS4 Azul de mi primo. "
             "1 nodo(s) BTHENUM/BTHLE eliminado(s) para PS4 Azul de mi primo. "
-            "«PS4 Azul de mi primo» conectado por Classic HID.",
+            "«PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado.",
         ),
     )
     window._apply_card_status(
@@ -202,23 +203,23 @@ def make_main_screenshot(raw_dir: Path, app: QApplication) -> Path:
         ConnectionStatus(
             ConnectionState.CLEANING,
             "Limpiando caché...",
-            "Eliminando nodos PnP fantasma de «DualSense Living»…",
+            "Desemparejando «DualSense Living» y eliminando nodos PnP fantasma…",
         ),
     )
     window._apply_card_status(
         ids[3],
         ConnectionStatus(
-            ConnectionState.WAITING,
-            "Esperando pairing...",
-            "No se encontraron nodos PnP fantasma para Clon PS4 Negro. "
-            "Acerca el mando y ponlo en modo pairing (luz parpadeando).",
+            ConnectionState.SEARCHING,
+            "Buscando mando en pairing...",
+            "Buscando «Clon PS4 Negro» por Classic HID + BLE "
+            "(MAC o nombre «Wireless Controller»)…",
         ),
     )
     for text, level in (
-        ("PS4 Azul de mi primo: 1 nodo(s) BTHENUM/BTHLE eliminado(s) para PS4 Azul de mi primo. Acerca el mando y ponlo en modo pairing.", "info"),
-        ("PS4 Azul de mi primo: «PS4 Azul de mi primo» conectado por Classic HID.", "success"),
-        ("DualSense Living: Eliminando nodos PnP fantasma de «DualSense Living»…", "warning"),
-        ("Clon PS4 Negro: No se encontraron nodos PnP fantasma para Clon PS4 Negro. Acerca el mando y ponlo en modo pairing (luz parpadeando).", "info"),
+        ("PS4 Azul de mi primo: Emparejamiento nativo eliminado en Windows (Classic HID). 1 nodo(s) BTHENUM/BTHLE eliminado(s).", "info"),
+        ("PS4 Azul de mi primo: «PS4 Azul de mi primo» encontrado por MAC vía Classic HID y conectado.", "success"),
+        ("DualSense Living: Desemparejando «DualSense Living» y eliminando nodos PnP fantasma…", "warning"),
+        ("Clon PS4 Negro: Buscando «Clon PS4 Negro» por Classic HID + BLE (MAC o nombre «Wireless Controller»)…", "info"),
     ):
         window._log(text, level)
 

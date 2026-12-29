@@ -35,7 +35,7 @@ from src.core.models import (
     mac_to_int,
     normalize_mac,
 )
-from src.core.pnp_cleaner import CleanupResult, PnpCleanerError
+from src.core.pnp_cleaner import CacheCleanResult, PnpCleanerError
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +78,47 @@ DeviceCallback = Callable[[DiscoveredDevice], None]
 
 
 @dataclass(slots=True)
+class PairingCandidate:
+    """A live device that matched a saved profile by MAC or by name."""
+
+    name: str
+    mac: str
+    transport: str
+    matched_by: str
+    matched_value: str
+    device_info: Any = None
+    paired: bool = False
+    rssi: int | None = None
+
+    @property
+    def match_description(self) -> str:
+        if self.matched_by == "name":
+            return f"nombre «{self.matched_value}»"
+        return "MAC"
+
+
+@dataclass(slots=True)
 class PairAttemptResult:
-    """Internal result of one Classic or BLE pairing attempt."""
+    """Result of one live search + pairing round."""
 
     success: bool
     message: str
     detail: str = ""
     code: str = ""
+    transport: str = ""
+    matched_by: str = ""
+    matched_value: str = ""
+    candidate_mac: str = ""
+    candidate_name: str = ""
+    searched_transports: tuple[str, ...] = ()
+
+    @property
+    def match_description(self) -> str:
+        if self.matched_by == "name":
+            return f"nombre «{self.matched_value}»"
+        if self.matched_by == "mac":
+            return "MAC"
+        return ""
 
 
 _PRIMARY_NODE_RE = re.compile(
@@ -93,9 +127,12 @@ _PRIMARY_NODE_RE = re.compile(
 )
 _COLON_MAC_AT_END_RE = re.compile(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})$")
 _HEX_ONLY_RE = re.compile(r"[^0-9A-F]")
+_MATCH_KEY_RE = re.compile(r"[^a-z0-9]+")
+_PLACEHOLDER_NAMES = frozenset({"mandobluetooth", "unknown", "desconocido"})
 
 _SCAN_CLASSIC = "classic"
 _SCAN_BLE = "ble"
+_BLE_OPEN_RETRIES = 3
 
 _PAIR_FAILURE_MESSAGES: dict[str, str] = {
     "AUTHENTICATION_TIMEOUT": (
@@ -167,6 +204,14 @@ def _notify(
 
 def _label_for(transport: str) -> str:
     return "Classic HID" if transport == _SCAN_CLASSIC else "BLE"
+
+
+def _attempt_label(attempt: PairAttemptResult) -> str:
+    if attempt.transport:
+        return _label_for(attempt.transport)
+    if attempt.searched_transports:
+        return " + ".join(_label_for(item) for item in attempt.searched_transports)
+    return "Bluetooth"
 
 
 def _friendly_stage_exception(transport: str, exc: BaseException) -> str:
@@ -333,12 +378,16 @@ def parse_windows_bluetooth_records(
     return devices
 
 
+def _extract_mac_from_id(identifier: str) -> str:
+    match = _COLON_MAC_AT_END_RE.search(identifier or "")
+    return match.group(1).upper() if match else ""
+
+
 def _parse_watcher_info(info: Any) -> tuple[str, str, bool] | None:
     """Extract (name, mac, paired) from a WinRT AEP DeviceInformation object."""
 
-    ident = str(getattr(info, "id", "") or "")
-    match = _COLON_MAC_AT_END_RE.search(ident)
-    if not match:
+    mac = _extract_mac_from_id(str(getattr(info, "id", "") or ""))
+    if not mac:
         return None
     name = clean_device_name(str(getattr(info, "name", "") or ""), default="")
     if not name:
@@ -350,7 +399,136 @@ def _parse_watcher_info(info: Any) -> tuple[str, str, bool] | None:
             paired = bool(pairing.is_paired)
         except Exception:
             paired = False
-    return name, match.group(1).upper(), paired
+    return name, mac, paired
+
+
+def _match_key(value: str) -> str:
+    """Canonical comparison key: case/punctuation/separator insensitive."""
+
+    return _MATCH_KEY_RE.sub("", (value or "").casefold())
+
+
+def profile_match_names(profile: ControllerProfile) -> list[str]:
+    """Names that identify the saved controller during a live pairing scan.
+
+    Both the original Windows/Bluetooth name and the user's alias are accepted
+    (the alias matters for legacy profiles without ``original_name``). Empty,
+    very short and placeholder names are ignored.
+    """
+
+    names: list[str] = []
+    seen_keys: set[str] = set()
+    for raw in (profile.original_name, profile.alias):
+        cleaned = " ".join((raw or "").split())
+        key = _match_key(cleaned)
+        if len(key) < 3 or key in _PLACEHOLDER_NAMES or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        names.append(cleaned)
+    return names
+
+
+def match_device_identity(
+    profile: ControllerProfile,
+    *,
+    name: str = "",
+    mac: str = "",
+) -> tuple[str, str] | None:
+    """Return ``("mac", mac)`` or ``("name", target_name)`` for a candidate.
+
+    The saved MAC is compared without separators (``:``, ``-``, etc. are
+    normalised). If it does not match, the live device name is compared
+    case/punctuation-insensitively against the profile's original name and
+    alias. This covers hybrids that rotate or mask their address in pairing
+    mode.
+    """
+
+    if mac:
+        try:
+            if normalize_mac(mac) == profile.mac:
+                return "mac", profile.mac
+        except ValueError:
+            pass
+    candidate_key = _match_key(name)
+    if candidate_key:
+        for target in profile_match_names(profile):
+            if _match_key(target) == candidate_key:
+                return "name", target
+    return None
+
+
+def _candidate_from_watcher_info(
+    profile: ControllerProfile,
+    info: Any,
+    transport: str = _SCAN_CLASSIC,
+) -> PairingCandidate | None:
+    """Build a candidate from a WinRT DeviceInformation delivered by a watcher."""
+
+    raw_name = str(getattr(info, "name", "") or "")
+    name = clean_device_name(raw_name, default="")
+    raw_mac = _extract_mac_from_id(str(getattr(info, "id", "") or ""))
+    match = match_device_identity(profile, name=raw_name, mac=raw_mac)
+    if match is None:
+        return None
+    mac = ""
+    if raw_mac:
+        try:
+            mac = normalize_mac(raw_mac)
+        except ValueError:
+            mac = ""
+    paired = False
+    pairing = getattr(info, "pairing", None)
+    if pairing is not None:
+        try:
+            paired = bool(pairing.is_paired)
+        except Exception:
+            paired = False
+    return PairingCandidate(
+        name=name or profile.alias,
+        mac=mac,
+        transport=transport,
+        matched_by=match[0],
+        matched_value=match[1],
+        device_info=info,
+        paired=paired,
+    )
+
+
+def _candidate_from_ble_detection(
+    profile: ControllerProfile,
+    device: Any,
+    advertisement: Any,
+) -> PairingCandidate | None:
+    """Build a BLE candidate from a BleakScanner detection callback."""
+
+    raw_name = getattr(device, "name", None) or getattr(advertisement, "local_name", None) or ""
+    raw_address = str(getattr(device, "address", "") or "")
+    match = match_device_identity(profile, name=str(raw_name), mac=raw_address)
+    if match is None:
+        return None
+    try:
+        mac = normalize_mac(raw_address)
+    except ValueError:
+        # A BLE candidate needs its live address to be opened for pairing.
+        return None
+    rssi_value = getattr(advertisement, "rssi", None)
+    if rssi_value is None:
+        rssi_value = getattr(device, "rssi", None)
+    try:
+        rssi = int(rssi_value) if rssi_value is not None else None
+    except (TypeError, ValueError):
+        rssi = None
+    name = clean_device_name(str(raw_name), default=profile.alias)
+    return PairingCandidate(
+        name=name,
+        mac=mac,
+        transport=_SCAN_BLE,
+        matched_by=match[0],
+        matched_value=match[1],
+        device_info=None,
+        paired=False,
+        rssi=rssi,
+    )
 
 
 class BluetoothManager:
@@ -362,14 +540,16 @@ class BluetoothManager:
         lookup_timeout: float = 8.0,
         classic_timeout: float = 26.0,
         ble_timeout: float = 26.0,
-        advertisement_timeout: float = 7.0,
-        state_delay: float = 0.45,
+        search_timeout: float = 14.0,
+        unpair_timeout: float = 6.0,
+        pair_retry_delay: float = 0.35,
     ) -> None:
         self._lookup_timeout = max(0.1, float(lookup_timeout))
         self._classic_timeout = max(0.1, float(classic_timeout))
         self._ble_timeout = max(0.1, float(ble_timeout))
-        self._advertisement_timeout = max(0.1, float(advertisement_timeout))
-        self._state_delay = max(0.0, float(state_delay))
+        self._search_timeout = max(0.05, float(search_timeout))
+        self._unpair_timeout = max(0.1, float(unpair_timeout))
+        self._pair_retry_delay = max(0.0, float(pair_retry_delay))
         self._op_lock = threading.Lock()
 
     # ------------------------------------------------------------------ listing
@@ -570,37 +750,37 @@ class BluetoothManager:
             on_progress,
             ConnectionState.CLEANING,
             "Limpiando caché...",
-            f"Buscando nodos PnP fantasma de «{alias}»…",
+            f"Desemparejando «{alias}» y buscando nodos PnP fantasma…",
         )
-        cleanup, error_detail = await self._cleanup_nodes(profile)
-        if cleanup is None:
+        cache, error_detail = await self._cleanup_nodes(profile)
+        if cache is None:
             message = f"No se pudo consultar la caché PnP de «{alias}»."
             _notify(on_progress, ConnectionState.ERROR, message, error_detail)
             return ReconnectOutcome(False, ConnectionState.ERROR, message, detail=error_detail)
 
-        if cleanup.failed and not cleanup.removed:
-            message, detail = self._cleanup_failure(profile, cleanup)
+        if cache.failed and not cache.removed:
+            message, detail = self._cleanup_failure(profile, cache)
             _notify(on_progress, ConnectionState.ERROR, message, detail)
             return ReconnectOutcome(
                 False,
                 ConnectionState.ERROR,
                 message,
                 detail=detail,
-                removed_nodes=cleanup.removed_count,
+                removed_nodes=cache.removed_count,
                 clean_only=True,
             )
 
-        summary = cleanup.summary_message()
+        summary = cache.summary_message()
         detail = f"{summary} La caché está lista para un nuevo emparejamiento."
-        if cleanup.failed:
-            detail = f"{detail}\nAvisos: {cleanup.failure_detail}"
+        if cache.failed:
+            detail = f"{detail}\nAvisos: {cache.failure_detail}"
         _notify(on_progress, ConnectionState.READY, "Listo para reconectar", detail)
         return ReconnectOutcome(
             True,
             ConnectionState.READY,
             "Caché limpia",
             detail=detail,
-            removed_nodes=cleanup.removed_count,
+            removed_nodes=cache.removed_count,
             clean_only=True,
         )
 
@@ -614,90 +794,71 @@ class BluetoothManager:
             on_progress,
             ConnectionState.CLEANING,
             "Limpiando caché...",
-            f"Eliminando nodos PnP fantasma de «{alias}»…",
+            f"Desemparejando «{alias}» y eliminando nodos PnP fantasma…",
         )
-        cleanup, error_detail = await self._cleanup_nodes(profile)
-        if cleanup is None:
+        cache, error_detail = await self._cleanup_nodes(profile)
+        if cache is None:
             message = f"No se pudo consultar la caché PnP de «{alias}»."
             _notify(on_progress, ConnectionState.ERROR, message, error_detail)
             return ReconnectOutcome(False, ConnectionState.ERROR, message, detail=error_detail)
 
-        if cleanup.failed and not cleanup.removed:
-            message, detail = self._cleanup_failure(profile, cleanup)
+        if cache.failed and not cache.removed:
+            message, detail = self._cleanup_failure(profile, cache)
             _notify(on_progress, ConnectionState.ERROR, message, detail)
             return ReconnectOutcome(
                 False,
                 ConnectionState.ERROR,
                 message,
                 detail=detail,
-                removed_nodes=cleanup.removed_count,
+                removed_nodes=cache.removed_count,
             )
 
-        cleanup_summary = cleanup.summary_message()
+        cleanup_summary = cache.summary_message()
         warning_suffix = ""
-        if cleanup.failed:
-            warning_suffix = f"\nAvisos de limpieza: {cleanup.failure_detail}"
+        if cache.failed:
+            warning_suffix = f"\nAvisos de limpieza: {cache.failure_detail}"
 
+        # Live search: AUTO runs Classic watchers + BLE scanner in parallel.
         if profile.protocol is ConnectionProtocol.CLASSIC:
-            transports = [_SCAN_CLASSIC]
+            first_transports: tuple[str, ...] = (_SCAN_CLASSIC,)
         elif profile.protocol is ConnectionProtocol.BLE:
-            transports = [_SCAN_BLE]
+            first_transports = (_SCAN_BLE,)
         else:
-            transports = [_SCAN_CLASSIC, _SCAN_BLE]
+            first_transports = (_SCAN_CLASSIC, _SCAN_BLE)
 
-        failures: list[tuple[str, PairAttemptResult]] = []
-        for index, transport in enumerate(transports):
-            label = _label_for(transport)
-            if index == 0:
-                wait_detail = (
-                    f"{cleanup_summary} Acerca el mando y ponlo en modo pairing "
-                    "(luz parpadeando)."
-                )
-            else:
-                previous = failures[0][1] if failures else None
-                reason = previous.message if previous is not None else "sin respuesta"
-                wait_detail = (
-                    f"Classic HID no respondió: {reason} {cleanup_summary} "
-                    "Probando ahora por Bluetooth Low Energy (BLE)…"
-                )
-            _notify(on_progress, ConnectionState.WAITING, "Esperando pairing...", wait_detail)
-            await self._pause_before_pairing()
-            _notify(
-                on_progress,
-                ConnectionState.PAIRING,
-                "Emparejando...",
-                f"Solicitando emparejamiento {label} a Windows para «{alias}»…",
+        failures: list[PairAttemptResult] = []
+        first_attempt = await self._search_and_pair(profile, first_transports, on_progress)
+        if first_attempt.success:
+            return self._connected_outcome(
+                profile, cache, cleanup_summary, warning_suffix, first_attempt, on_progress
             )
-            if transport == _SCAN_CLASSIC:
-                attempt = await self._pair_classic(profile)
-            else:
-                attempt = await self._pair_ble(profile)
-            if attempt.success:
-                extra = f" {attempt.message}" if attempt.message else ""
-                detail = f"{cleanup_summary} «{alias}» conectado por {label}.{extra}{warning_suffix}"
-                _notify(on_progress, ConnectionState.CONNECTED, "Conectado", detail.strip())
-                return ReconnectOutcome(
-                    True,
-                    ConnectionState.CONNECTED,
-                    f"«{alias}» conectado por {label}.",
-                    detail=detail.strip(),
-                    method=transport,
-                    removed_nodes=cleanup.removed_count,
-                )
-            failures.append((transport, attempt))
-            if profile.protocol is not ConnectionProtocol.AUTO:
-                break
+        failures.append(first_attempt)
 
-        if len(failures) > 1:
+        # AUTO fallback: only when a real device was found but pairing failed.
+        # Retry with the other radio using the live search again.
+        if profile.protocol is ConnectionProtocol.AUTO and first_attempt.transport:
+            other_transport = (
+                _SCAN_BLE if first_attempt.transport == _SCAN_CLASSIC else _SCAN_CLASSIC
+            )
+            fallback_attempt = await self._search_and_pair(
+                profile, (other_transport,), on_progress
+            )
+            if fallback_attempt.success:
+                return self._connected_outcome(
+                    profile, cache, cleanup_summary, warning_suffix, fallback_attempt, on_progress
+                )
+            failures.append(fallback_attempt)
+
+        if profile.protocol is ConnectionProtocol.AUTO:
             message = f"No se pudo reconectar «{alias}» por Classic ni por BLE."
-        elif failures:
-            message = f"No se pudo reconectar «{alias}» por {_label_for(failures[0][0])}."
-        else:  # pragma: no cover - transports is never empty
-            message = f"No se pudo reconectar «{alias}»."
+        elif profile.protocol is ConnectionProtocol.BLE:
+            message = f"No se pudo reconectar «{alias}» por BLE."
+        else:
+            message = f"No se pudo reconectar «{alias}» por Classic HID."
         detail_lines = [
-            f"{_label_for(transport)}: {attempt.message}"
+            f"{_attempt_label(attempt)}: {attempt.message}"
             + (f" ({attempt.detail})" if attempt.detail else "")
-            for transport, attempt in failures
+            for attempt in failures
         ]
         detail = "\n".join(detail_lines) + warning_suffix
         _notify(on_progress, ConnectionState.ERROR, message, detail.strip())
@@ -706,31 +867,415 @@ class BluetoothManager:
             ConnectionState.ERROR,
             message,
             detail=detail.strip(),
-            removed_nodes=cleanup.removed_count,
+            removed_nodes=cache.removed_count,
         )
 
-    async def _pause_before_pairing(self) -> None:
-        # Gives the user a visible "Esperando pairing..." beat before the
-        # blocking WinRT call and lets Qt paint the status transition.
-        if self._state_delay > 0:
-            await asyncio.sleep(self._state_delay)
+    def _connected_outcome(
+        self,
+        profile: ControllerProfile,
+        cache: CacheCleanResult,
+        cleanup_summary: str,
+        warning_suffix: str,
+        attempt: PairAttemptResult,
+        on_progress: ProgressCallback | None,
+    ) -> ReconnectOutcome:
+        alias = profile.alias
+        label = _label_for(attempt.transport)
+        match_text = attempt.match_description or "MAC"
+        detail = (
+            f"{cleanup_summary} «{alias}» encontrado por {match_text} vía {label} y conectado. "
+            f"{attempt.message}{warning_suffix}"
+        ).strip()
+        _notify(on_progress, ConnectionState.CONNECTED, "Conectado", detail)
+        return ReconnectOutcome(
+            True,
+            ConnectionState.CONNECTED,
+            f"«{alias}» conectado por {label} (encontrado por {match_text}).",
+            detail=detail,
+            method=attempt.transport,
+            removed_nodes=cache.removed_count,
+        )
+
+    async def _search_and_pair(
+        self,
+        profile: ControllerProfile,
+        transports: Sequence[str],
+        on_progress: ProgressCallback | None,
+    ) -> PairAttemptResult:
+        """Run a live watcher/BLE search and pair with the first match."""
+
+        searched = tuple(transports)
+        labels = " + ".join(_label_for(item) for item in searched)
+        target_names = profile_match_names(profile)
+        targets = f"MAC {profile.mac}"
+        if target_names:
+            targets += " o nombre " + " / ".join(f"«{name}»" for name in target_names)
+        _notify(
+            on_progress,
+            ConnectionState.SEARCHING,
+            "Buscando mando en pairing...",
+            f"Buscando «{profile.alias}» por {labels} ({targets})…",
+        )
+        try:
+            candidate = await self._live_search(profile, searched)
+        except BluetoothUnavailableError as exc:
+            return PairAttemptResult(
+                False,
+                "El escáner Bluetooth en vivo no está disponible.",
+                detail=str(exc),
+                code="scanner_unavailable",
+                searched_transports=searched,
+            )
+        except BluetoothManagerError as exc:
+            return PairAttemptResult(
+                False,
+                f"No se pudo iniciar la búsqueda en vivo por {labels}.",
+                detail=str(exc),
+                code="search_error",
+                searched_transports=searched,
+            )
+        except Exception as exc:
+            return PairAttemptResult(
+                False,
+                f"No se pudo completar la búsqueda en vivo por {labels}.",
+                detail=f"{type(exc).__name__}: {exc}",
+                code="search_exception",
+                searched_transports=searched,
+            )
+        if candidate is None:
+            seconds = int(round(self._search_timeout))
+            return PairAttemptResult(
+                False,
+                (
+                    f"No se detectó «{profile.alias}» en modo pairing por {labels} en {seconds} s. "
+                    "Asegúrate de que está encendido, en modo pairing y cerca del PC."
+                ),
+                detail=f"Sin coincidencias por {targets}.",
+                code="not_found",
+                searched_transports=searched,
+            )
+
+        label = _label_for(candidate.transport)
+        match_text = candidate.match_description
+        mac_suffix = f" ({candidate.mac})" if candidate.mac else ""
+        _notify(
+            on_progress,
+            ConnectionState.PAIRING,
+            "Emparejando...",
+            (
+                f"Mando encontrado por {match_text} vía {label}{mac_suffix}. "
+                f"Solicitando emparejamiento {label} a Windows…"
+            ),
+        )
+        attempt = await self._pair_candidate(profile, candidate)
+        if not attempt.searched_transports:
+            attempt.searched_transports = (candidate.transport,)
+        return attempt
+
+    async def _live_search(
+        self,
+        profile: ControllerProfile,
+        transports: Sequence[str],
+    ) -> PairingCandidate | None:
+        """Run Classic AEP watchers and the BLE scanner concurrently.
+
+        Returns the first matching candidate (MAC matches are checked before
+        name matches inside each candidate) or ``None`` after the configured
+        12–15 s live-search window.
+        """
+
+        loop = asyncio.get_running_loop()
+        found: asyncio.Future[PairingCandidate] = loop.create_future()
+
+        def resolve(candidate: PairingCandidate) -> None:
+            if not found.done():
+                found.set_result(candidate)
+
+        def offer(candidate: PairingCandidate) -> None:
+            # Watcher callbacks arrive on WinRT threads; BLE callbacks on the
+            # loop thread. call_soon_threadsafe handles both safely.
+            try:
+                loop.call_soon_threadsafe(resolve, candidate)
+            except RuntimeError:
+                pass
+
+        tasks: list[asyncio.Task[Any]] = []
+        if _SCAN_CLASSIC in transports:
+            tasks.append(asyncio.create_task(self._classic_live_watch(profile, offer)))
+        if _SCAN_BLE in transports:
+            tasks.append(asyncio.create_task(self._ble_live_scan(profile, offer)))
+        if not tasks:
+            return None
+
+        pending: set[asyncio.Task[Any]] = set(tasks)
+        errors: list[str] = []
+        deadline = loop.time() + self._search_timeout
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                done, _ = await asyncio.wait(
+                    {found, *pending},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if found in done:
+                    return found.result()
+                if not done:
+                    break
+                for task in done & pending:
+                    pending.discard(task)
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is not None:
+                        errors.append(f"{type(exc).__name__}: {exc}")
+                        logger.warning("Búsqueda en vivo interrumpida: %s", exc)
+                    else:
+                        errors.append("Un escáner terminó sin encontrar el mando.")
+                if not pending:
+                    raise BluetoothManagerError(
+                        " / ".join(errors) or "Ningún escáner pudo iniciar."
+                    )
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return None
+
+    async def _classic_live_watch(
+        self,
+        profile: ControllerProfile,
+        offer: Callable[[PairingCandidate], None],
+    ) -> None:
+        """Listen to Classic AEP watchers (unpaired inquiry + paired cache)."""
+
+        _require_winsdk()
+        assert BluetoothDevice is not None
+        assert DeviceInformation is not None
+        assert DeviceInformationKind is not None
+
+        selectors: list[str] = []
+        for selector in (
+            BluetoothDevice.get_device_selector_from_pairing_state(False),
+            BluetoothDevice.get_device_selector(),
+        ):
+            if selector and selector not in selectors:
+                selectors.append(selector)
+        properties = [
+            "System.Devices.Aep.DeviceAddress",
+            "System.Devices.Aep.SignalStrength",
+            "System.Devices.Aep.IsPaired",
+        ]
+
+        def on_added(_watcher: Any, info: Any) -> None:
+            try:
+                candidate = _candidate_from_watcher_info(profile, info, _SCAN_CLASSIC)
+                if candidate is not None:
+                    offer(candidate)
+            except Exception:  # pragma: no cover - watcher events are best effort
+                logger.debug("Evento Classic ignorado por formato inesperado", exc_info=True)
+
+        watchers: list[Any] = []
+        callbacks: list[Any] = [on_added]
+        errors: list[str] = []
+        try:
+            for selector in selectors:
+                watcher: Any = None
+                try:
+                    watcher = DeviceInformation.create_watcher(
+                        selector, properties, DeviceInformationKind.ASSOCIATION_ENDPOINT
+                    )
+                    if watcher is None:
+                        continue
+                    watcher.add_added(on_added)
+                    watcher.start()
+                    watchers.append(watcher)
+                except Exception as exc:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                    logger.debug("No se pudo iniciar un watcher Classic: %s", exc)
+                    if watcher is not None:
+                        try:
+                            watcher.stop()
+                        except Exception:
+                            pass
+            if not watchers:
+                suffix = f": {errors[0]}" if errors else "."
+                raise BluetoothManagerError(
+                    f"No se pudo iniciar el observador Classic de Windows{suffix}"
+                )
+            await asyncio.Event().wait()
+        finally:
+            for watcher in watchers:
+                try:
+                    watcher.stop()
+                except Exception:
+                    pass
+            _ = callbacks
+
+    async def _ble_live_scan(
+        self,
+        profile: ControllerProfile,
+        offer: Callable[[PairingCandidate], None],
+    ) -> None:
+        """Run an active BLE scan in parallel with the Classic watchers."""
+
+        _require_bleak()
+
+        def on_detection(device: Any, advertisement: Any) -> None:
+            try:
+                candidate = _candidate_from_ble_detection(profile, device, advertisement)
+                if candidate is not None:
+                    offer(candidate)
+            except Exception:  # pragma: no cover - advertisements can be malformed
+                logger.debug("Anuncio BLE ignorado por formato inesperado", exc_info=True)
+
+        scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active")
+        await scanner.start()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            try:
+                await scanner.stop()
+            except Exception:
+                pass
+
+    async def _pair_candidate(
+        self,
+        profile: ControllerProfile,
+        candidate: PairingCandidate,
+    ) -> PairAttemptResult:
+        """Call ``DeviceInformation.pairing.pair_async()`` for a live match."""
+
+        label = _label_for(candidate.transport)
+        base_fields: dict[str, Any] = {
+            "transport": candidate.transport,
+            "matched_by": candidate.matched_by,
+            "matched_value": candidate.matched_value,
+            "candidate_mac": candidate.mac,
+            "candidate_name": candidate.name,
+            "searched_transports": (candidate.transport,),
+        }
+        device_info = candidate.device_info
+        ble_device: Any = None
+        try:
+            if device_info is None:
+                if candidate.transport != _SCAN_BLE or not candidate.mac:
+                    return PairAttemptResult(
+                        False,
+                        (
+                            f"El mando encontrado por {candidate.match_description} no expone "
+                            "DeviceInformation para emparejar."
+                        ),
+                        code="no_device_info",
+                        **base_fields,
+                    )
+                ble_device = await self._open_ble_device(candidate.mac)
+                if ble_device is None:
+                    return PairAttemptResult(
+                        False,
+                        (
+                            f"Se detectó el mando por {candidate.match_description} vía BLE, "
+                            "pero Windows no pudo abrirlo para emparejar. Acércalo y reintenta."
+                        ),
+                        detail=(
+                            "BluetoothLEDevice.from_bluetooth_address_async devolvió None tras "
+                            f"{_BLE_OPEN_RETRIES} intentos para {candidate.mac}."
+                        ),
+                        code="open_failed",
+                        **base_fields,
+                    )
+                device_info = getattr(ble_device, "device_information", None)
+
+            pairing = getattr(device_info, "pairing", None)
+            if pairing is None:
+                return PairAttemptResult(
+                    False,
+                    f"Windows no expuso la interfaz de emparejamiento para el mando encontrado vía {label}.",
+                    code="no_pairing",
+                    **base_fields,
+                )
+
+            # Defensive second unpair: if the Bluetooth service rebuilt the
+            # ghost node between cleanup and discovery, remove the link key
+            # again so pair_async negotiates a fresh one instead of ALREADY_PAIRED.
+            try:
+                if bool(getattr(pairing, "is_paired", False)):
+                    await asyncio.wait_for(pairing.unpair_async(), timeout=self._unpair_timeout)
+            except Exception as exc:  # pragma: no cover - defensive best effort
+                logger.debug("No se pudo desemparejar antes de pair_async (%s): %s", label, exc)
+
+            timeout = self._classic_timeout if candidate.transport == _SCAN_CLASSIC else self._ble_timeout
+            try:
+                result = await asyncio.wait_for(pairing.pair_async(), timeout=timeout)
+            except TimeoutError:
+                return PairAttemptResult(
+                    False,
+                    (
+                        f"El emparejamiento {label} agotó el tiempo de espera. "
+                        "Pon el mando en modo pairing y vuelve a intentarlo."
+                    ),
+                    detail=f"pair_async > {timeout:.1f}s",
+                    code="pair_timeout",
+                    **base_fields,
+                )
+            outcome = _pair_status_message(result)
+            for key, value in base_fields.items():
+                setattr(outcome, key, value)
+            return outcome
+        except Exception as exc:
+            return PairAttemptResult(
+                False,
+                _friendly_stage_exception(candidate.transport, exc),
+                detail=f"{type(exc).__name__}: {exc}",
+                code="exception",
+                **base_fields,
+            )
+        finally:
+            _safe_close(ble_device)
+
+    async def _open_ble_device(self, mac: str) -> Any:
+        """Open the live BLE device using the address just seen by BleakScanner."""
+
+        assert BluetoothLEDevice is not None
+        mac_int = mac_to_int(mac)
+        lookup_timeout = min(self._lookup_timeout, 4.0)
+        for attempt in range(_BLE_OPEN_RETRIES):
+            device: Any = None
+            try:
+                device = await asyncio.wait_for(
+                    BluetoothLEDevice.from_bluetooth_address_async(mac_int),
+                    timeout=lookup_timeout,
+                )
+            except TimeoutError:
+                device = None
+            if device is not None:
+                return device
+            if attempt < _BLE_OPEN_RETRIES - 1:
+                await asyncio.sleep(self._pair_retry_delay)
+        return None
 
     async def _cleanup_nodes(
         self, profile: ControllerProfile
-    ) -> tuple[CleanupResult | None, str]:
+    ) -> tuple[CacheCleanResult | None, str]:
         try:
-            cleanup = await asyncio.to_thread(
-                pnp_cleaner.remove_device, profile.mac, profile.alias, timeout=30.0
+            cache = await pnp_cleaner.clean_bluetooth_cache(
+                profile.mac,
+                profile.alias,
+                timeout=30.0,
+                unpair_timeout=self._unpair_timeout,
             )
         except (PnpCleanerError, ValueError, OSError) as exc:
             return None, str(exc)
-        return cleanup, ""
+        return cache, ""
 
     @staticmethod
     def _cleanup_failure(
-        profile: ControllerProfile, cleanup: CleanupResult
+        profile: ControllerProfile, cache: CacheCleanResult
     ) -> tuple[str, str]:
-        if cleanup.requires_elevation:
+        if cache.requires_elevation:
             message = "Se requieren permisos de administrador para limpiar la caché Bluetooth."
             detail = (
                 "Super Connect necesita privilegios de administrador para ejecutar "
@@ -739,196 +1284,5 @@ class BluetoothManager:
             )
             return message, detail
         message = f"No se pudo limpiar la caché de «{profile.alias}»."
-        detail = cleanup.failure_detail or cleanup.summary_message()
+        detail = cache.failure_detail or cache.summary_message()
         return message, detail
-
-    async def _pair_classic(self, profile: ControllerProfile) -> PairAttemptResult:
-        assert BluetoothDevice is not None
-        alias = profile.alias
-        mac_int = mac_to_int(profile.mac)
-        device: Any = None
-        try:
-            try:
-                device = await asyncio.wait_for(
-                    BluetoothDevice.from_bluetooth_address_async(mac_int),
-                    timeout=self._lookup_timeout,
-                )
-            except TimeoutError:
-                return PairAttemptResult(
-                    False,
-                    "Windows tardó demasiado en localizar el mando por Classic HID.",
-                    detail=f"from_bluetooth_address_async > {self._lookup_timeout:.1f}s",
-                    code="lookup_timeout",
-                )
-            if device is None:
-                return PairAttemptResult(
-                    False,
-                    (
-                        "No se encontró el mando por Bluetooth Classic. Asegúrate de que "
-                        "está encendido, en modo pairing y cerca del PC."
-                    ),
-                    detail="BluetoothDevice.from_bluetooth_address_async devolvió None.",
-                    code="not_found",
-                )
-            pairing = device.device_information.pairing
-            if pairing.is_paired:
-                if self._is_connected(device):
-                    return PairAttemptResult(
-                        True,
-                        f"«{alias}» ya estaba emparejado y conectado.",
-                        code="already_connected",
-                    )
-                return PairAttemptResult(
-                    False,
-                    (
-                        "Windows aún conserva el emparejamiento de este mando, pero no está "
-                        "conectado. Usa «Solo limpiar caché» y vuelve a intentarlo."
-                    ),
-                    detail="pairing.is_paired=True y connection_status no es CONNECTED.",
-                    code="stale_pairing",
-                )
-            try:
-                result = await asyncio.wait_for(
-                    pairing.pair_async(), timeout=self._classic_timeout
-                )
-            except TimeoutError:
-                return PairAttemptResult(
-                    False,
-                    (
-                        "El emparejamiento Classic HID agotó el tiempo de espera. "
-                        "Pon el mando en modo pairing y vuelve a intentarlo."
-                    ),
-                    detail=f"pair_async > {self._classic_timeout:.1f}s",
-                    code="pair_timeout",
-                )
-            return _pair_status_message(result)
-        except Exception as exc:
-            return PairAttemptResult(
-                False,
-                _friendly_stage_exception(_SCAN_CLASSIC, exc),
-                detail=f"{type(exc).__name__}: {exc}",
-                code="exception",
-            )
-        finally:
-            _safe_close(device)
-
-    async def _pair_ble(self, profile: ControllerProfile) -> PairAttemptResult:
-        assert BluetoothLEDevice is not None
-        alias = profile.alias
-        mac_int = mac_to_int(profile.mac)
-        device: Any = None
-        try:
-            try:
-                device = await asyncio.wait_for(
-                    BluetoothLEDevice.from_bluetooth_address_async(mac_int),
-                    timeout=self._lookup_timeout,
-                )
-            except TimeoutError:
-                device = None
-
-            if device is None:
-                if BleakScanner is None:
-                    return PairAttemptResult(
-                        False,
-                        "No se pudo cargar bleak para buscar el mando por BLE.",
-                        detail=str(_BLEAK_IMPORT_ERROR or "BleakScanner no disponible"),
-                        code="bleak_unavailable",
-                    )
-                try:
-                    found = await asyncio.wait_for(
-                        BleakScanner.find_device_by_address(
-                            profile.mac, timeout=self._advertisement_timeout
-                        ),
-                        timeout=self._advertisement_timeout + 4.0,
-                    )
-                except TimeoutError:
-                    found = None
-                except Exception as exc:
-                    return PairAttemptResult(
-                        False,
-                        _friendly_stage_exception(_SCAN_BLE, exc),
-                        detail=f"BleakScanner: {type(exc).__name__}: {exc}",
-                        code="ble_scan_error",
-                    )
-                if found is None:
-                    return PairAttemptResult(
-                        False,
-                        (
-                            "No se detectó publicidad BLE del mando. Asegúrate de que está "
-                            "en modo pairing, encendido y cerca del PC."
-                        ),
-                        detail=(
-                            "BluetoothLEDevice.from_bluetooth_address_async devolvió None y "
-                            f"BleakScanner no lo vio en {self._advertisement_timeout:.1f}s."
-                        ),
-                        code="not_advertising",
-                    )
-                try:
-                    device = await asyncio.wait_for(
-                        BluetoothLEDevice.from_bluetooth_address_async(mac_int),
-                        timeout=self._lookup_timeout,
-                    )
-                except TimeoutError:
-                    device = None
-                if device is None:
-                    return PairAttemptResult(
-                        False,
-                        (
-                            "El mando se anunció por BLE, pero Windows no pudo abrirlo. "
-                            "Acércalo y vuelve a intentarlo."
-                        ),
-                        detail="BluetoothLEDevice.from_bluetooth_address_async devolvió None tras el escaneo.",
-                        code="open_failed",
-                    )
-
-            pairing = device.device_information.pairing
-            if pairing.is_paired:
-                if self._is_connected(device):
-                    return PairAttemptResult(
-                        True,
-                        f"«{alias}» ya estaba emparejado y conectado por BLE.",
-                        code="already_connected",
-                    )
-                return PairAttemptResult(
-                    False,
-                    (
-                        "Windows aún conserva el emparejamiento BLE de este mando, pero no está "
-                        "conectado. Usa «Solo limpiar caché» y vuelve a intentarlo."
-                    ),
-                    detail="pairing.is_paired=True y connection_status no es CONNECTED.",
-                    code="stale_pairing",
-                )
-            try:
-                result = await asyncio.wait_for(
-                    pairing.pair_async(), timeout=self._ble_timeout
-                )
-            except TimeoutError:
-                return PairAttemptResult(
-                    False,
-                    (
-                        "El emparejamiento BLE agotó el tiempo de espera. "
-                        "Pon el mando en modo pairing y vuelve a intentarlo."
-                    ),
-                    detail=f"pair_async > {self._ble_timeout:.1f}s",
-                    code="pair_timeout",
-                )
-            return _pair_status_message(result)
-        except Exception as exc:
-            return PairAttemptResult(
-                False,
-                _friendly_stage_exception(_SCAN_BLE, exc),
-                detail=f"{type(exc).__name__}: {exc}",
-                code="exception",
-            )
-        finally:
-            _safe_close(device)
-
-    @staticmethod
-    def _is_connected(device: Any) -> bool:
-        connection_status = getattr(device, "connection_status", None)
-        if BluetoothConnectionStatus is None or connection_status is None:
-            return False
-        try:
-            return bool(connection_status == BluetoothConnectionStatus.CONNECTED)
-        except Exception:
-            return False

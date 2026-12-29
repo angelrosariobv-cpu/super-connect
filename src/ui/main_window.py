@@ -536,9 +536,9 @@ class MainWindow(QMainWindow):
             return
 
         initial_detail = (
-            f"Buscando nodos PnP fantasma de «{profile.alias}»…"
+            f"Desemparejando «{profile.alias}» y buscando nodos PnP fantasma…"
             if clean_only
-            else f"Eliminando nodos PnP fantasma de «{profile.alias}»…"
+            else f"Desemparejando «{profile.alias}» y eliminando nodos PnP fantasma…"
         )
         self._apply_card_status(
             controller_id,
@@ -574,7 +574,11 @@ class MainWindow(QMainWindow):
         state = status.state
         if state is ConnectionState.CLEANING:
             self._log(f"{alias}: {status.detail or status.message}", "warning")
-        elif state in {ConnectionState.WAITING, ConnectionState.PAIRING}:
+        elif state in {
+            ConnectionState.WAITING,
+            ConnectionState.SEARCHING,
+            ConnectionState.PAIRING,
+        }:
             self._log(f"{alias}: {status.detail or status.message}", "info")
         elif state is ConnectionState.CONNECTED:
             self._log(f"{alias}: {status.detail or status.message}", "success")

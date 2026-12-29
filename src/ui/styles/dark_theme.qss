@@ -361,17 +361,20 @@ QFrame#statusPill[state="cleaning"] QLabel#pillDot {
 }
 
 QFrame#statusPill[state="waiting"],
+QFrame#statusPill[state="searching"],
 QFrame#statusPill[state="pairing"] {
     background-color: rgba(34, 211, 238, 0.10);
     border-color: rgba(34, 211, 238, 0.42);
 }
 
 QFrame#statusPill[state="waiting"] QLabel#pillText,
+QFrame#statusPill[state="searching"] QLabel#pillText,
 QFrame#statusPill[state="pairing"] QLabel#pillText {
     color: #67E8F9;
 }
 
 QFrame#statusPill[state="waiting"] QLabel#pillDot,
+QFrame#statusPill[state="searching"] QLabel#pillDot,
 QFrame#statusPill[state="pairing"] QLabel#pillDot {
     background-color: #22D3EE;
 }

@@ -215,11 +215,18 @@ def _run_self_test(args: list[str]) -> int:
 
 
 async def _async_self_test() -> str:
-    # Exercise the manager coroutine wiring without touching any device.
-    manager = BluetoothManager(state_delay=0.0)
-    coroutine = manager.list_windows_paired()
-    result = await coroutine
-    return f"list_windows_paired ok ({len(result)} dispositivos)"
+    # Exercise the manager coroutine wiring and the native unpair path without
+    # touching any real device: the MAC below is a fictional locally
+    # administered address that cannot exist.
+    from src.core import pnp_cleaner
+
+    manager = BluetoothManager()
+    devices = await manager.list_windows_paired()
+    unpair = await pnp_cleaner.unpair_device("02:00:00:00:00:99", timeout=1.0)
+    return (
+        f"list_windows_paired ok ({len(devices)} dispositivos); "
+        f"unpair_device no-op ok ({len(unpair.unpaired)} cambios, {len(unpair.errors)} avisos)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

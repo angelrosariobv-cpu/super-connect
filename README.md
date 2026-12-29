@@ -72,10 +72,12 @@ Super Connect turns that repair ritual into a saved profile and a single click:
 
 1. **Register once** — pick a controller already known to Windows or scan for one in pairing mode (Classic inquiry +
    active BLE), give it an alias and confirm its category and protocol.
-2. **Press ⚡ RECONNECT** — the app removes the ghost `BTHENUM`/`BTHLE` nodes that contain that controller's MAC
-   and immediately asks Windows to pair it again through WinRT, using Classic HID, BLE, or an automatic
-   Classic → BLE fallback.
-3. **Watch it happen** — each card shows a live, colour-coded status and a three-step tracker
+2. **Press ⚡ RECONNECT** — the app first removes the pairing's link key from Windows with a native WinRT
+   `pairing.unpair_async()` (Classic and/or BLE), then deletes any residual `BTHENUM`/`BTHLE` ghost nodes and runs a
+   live 14-second search (Classic `DeviceWatcher` + active `BleakScanner`) that matches the saved MAC **or** the
+   controller name. As soon as the controller is seen, it pairs through that live `DeviceInformation.pairing.pair_async()`.
+3. **Watch it happen** — each card shows a live, colour-coded status (`Limpiando caché...` →
+   `Buscando mando en pairing...` → `Emparejando...` → `Conectado`) and a three-step tracker
    (`Limpiar caché → Emparejar → Conectado`). No operation blocks the UI.
 4. **Reconnect all** — for local multiplayer sessions, **⚡ Reconectar todos** queues every saved controller and
    reconnects them one at a time, while the collapsible log records exactly what happened.
@@ -83,8 +85,8 @@ Super Connect turns that repair ritual into a saved profile and a single click:
 Other niceties:
 
 - A modern dark “gaming/Fluent” interface built with PyQt6 and custom-painted widgets (no stock Tkinter look).
-- Inline alias editing, clickable copy-safe MAC display, and a **Solo limpiar caché** action that removes ghost nodes
-  without starting a pairing.
+- Inline alias editing, clickable copy-safe MAC display, and a **Solo limpiar caché** action that unpairs natively and
+  removes ghost nodes without starting a pairing.
 - A clear header pill: green **ADMIN** when elevated, clickable amber **ELEVACIÓN REQUERIDA** when not.
 - Atomic JSON storage with corruption quarantine, so a broken config never bricks the app.
 - An explicit `classic` / `ble` / `auto` transport saved for every controller.
@@ -105,12 +107,23 @@ The registration dialog always lets you confirm or override the suggested catego
 | **Xbox Wireless** | `Xbox Wireless Controller`, `Xbox One Controller` | `Xbox` name markers | `auto` | Green gamepad |
 | **Generic** | headphones, keyboards, unknown Bluetooth devices | Fallback when no controller rule matches | `ble` / `classic` when observed, otherwise `auto` | Slate gamepad |
 
-Protocol semantics:
+Protocol semantics (reconnect):
 
-- **`classic`** — `BluetoothDevice.from_bluetooth_address_async(mac)` → `pairing.pair_async()`.
-- **`ble`** — `BluetoothLEDevice.from_bluetooth_address_async(mac)` → `BleakScanner` wait for an advertisement if needed
-  → `pairing.pair_async()`.
-- **`auto`** — try Classic HID first; if it fails, wait for a BLE advertisement and try BLE.
+- **`classic`** — live search with `DeviceInformation.create_watcher(...)` using both
+  `BluetoothDevice.get_device_selector_from_pairing_state(False)` (unpaired devices in pairing mode) and
+  `BluetoothDevice.get_device_selector()` (paired cache); the first MAC/name match pairs through its
+  `DeviceInformation.pairing.pair_async()`.
+- **`ble`** — active `BleakScanner` search matched by MAC or name; the live BLE address is opened with
+  `BluetoothLEDevice.from_bluetooth_address_async(...)` and paired through `device_information.pairing.pair_async()`.
+- **`auto`** — Classic watchers and the BLE scanner run **in parallel** during the same 14-second window. If the first
+  match is found but `pair_async()` fails, the other radio is searched again as a fallback.
+
+Why live search instead of `from_bluetooth_address_async(saved_mac)`? Many hybrid controllers rotate or mask their
+Bluetooth address in pairing mode, so the stored MAC is not visible to Windows even though the controller appears in
+*Settings → Bluetooth*. The live search matches the saved MAC **or** the device name (original Windows/Bluetooth name
+or saved alias), and pairs using the live `DeviceInformation`, which is reliable even when the MAC changed. Matching
+ignores case, spaces and punctuation; MAC matching is checked first for every candidate, and a defensive second
+`unpair_async()` is issued before pairing if Windows has rebuilt a still-paired ghost entry.
 
 Classification is intentionally transparent: a clone with an unusual name or a hybrid in Classic-only mode can be
 re-categorised in the registration form before saving.
@@ -132,37 +145,51 @@ For a saved controller with MAC `AA:BB:CC:DD:EE:FF` and protocol `classic`, `ble
 Click RECONNECT
   │
   ├─ 1. Card → "Limpiando caché..." (amber, pulsing)
-  │     PowerShell (hidden, -NoProfile -EncodedCommand):
-  │       Get-PnpDevice
-  │       filter InstanceId matching ^(BTHENUM|BTHLE|BTHLEDevice)\ and containing AABBCCDDEEFF
-  │     For every node: pnputil /remove-device "<InstanceId>"   (CREATE_NO_WINDOW, no shell)
+  │     a) Native WinRT unpair (before touching PnP):
+  │          BluetoothDevice.from_bluetooth_address_async(mac_int)      → Classic device_information
+  │          BluetoothLEDevice.from_bluetooth_address_async(mac_int)    → BLE device_information
+  │          if pairing.is_paired: await pairing.unpair_async()         (link key removed from the service cache)
+  │          missing devices / already-unpaired / errors are silent no-ops
+  │     b) Residual PnP nodes:
+  │          PowerShell (hidden, -NoProfile -EncodedCommand):
+  │            Get-PnpDevice
+  │            filter InstanceId matching ^(BTHENUM|BTHLE|BTHLEDevice)\ and containing AABBCCDDEEFF
+  │          For every node: pnputil /remove-device "<InstanceId>"     (CREATE_NO_WINDOW, no shell)
   │
-  ├─ 2. Card → "Esperando pairing..." (cyan)
-  │     "Acerca el mando y ponlo en modo pairing (luz parpadeando)."
+  ├─ 2. Card → "Buscando mando en pairing..." (cyan, pulsing) — up to 14 s
+  │     Classic (parallel):
+  │       DeviceInformation.create_watcher(unpaired selector, ASSOCIATION_ENDPOINT)
+  │       DeviceInformation.create_watcher(paired selector,   ASSOCIATION_ENDPOINT)
+  │     BLE (parallel):
+  │       BleakScanner(detection_callback=..., scanning_mode="active")
+  │     Match = saved MAC (any separators) OR name (original_name / alias, case & punctuation insensitive)
   │
-  ├─ 3. Card → "Emparejando..." (cyan, pulsing)
-  │     classic / auto → BluetoothDevice.from_bluetooth_address_async(mac_int)
-  │                        if not paired → pairing.pair_async()  (timeout 26 s)
-  │     ble / auto fallback → BluetoothLEDevice.from_bluetooth_address_async(mac_int)
-  │                        if None → BleakScanner.find_device_by_address(mac, timeout=7 s)
-  │                        → BluetoothLEDevice… → pairing.pair_async()
+  ├─ 3. Card → "Emparejando..." (cyan, pulsing) as soon as the first match arrives
+  │     Classic match → live DeviceInformation.pairing.pair_async()          (timeout 26 s)
+  │     BLE match     → BluetoothLEDevice.from_bluetooth_address_async(live_mac)
+  │                     → device_information.pairing.pair_async()          (timeout 26 s)
+  │     If the live pairing still reports is_paired, unpair_async() is called once more first.
   │
   ├─ 4a. Success → "Conectado" (green), timestamp saved to controllers.json
-  │      "1 nodo(s) BTHENUM/BTHLE eliminado(s) para DualSense. «DualSense» conectado por Classic HID."
+  │      "Emparejamiento nativo eliminado en Windows (Classic HID) para DualSense. Sin nodos PnP fantasma.
+  │       «DualSense» encontrado por nombre «DualSense Wireless Controller» vía Classic HID y conectado."
   │
   └─ 4b. Failure → "Error" (red) + tooltip/detail:
          e.g. "No se pudo reconectar «Temu Pro» por Classic ni por BLE."
-              "Classic HID: El mando no respondió a tiempo…"
-              "BLE: No se detectó publicidad BLE del mando…"
+              "Classic HID: El emparejamiento Classic HID agotó el tiempo de espera…"
+              "BLE: No se detectó «Temu Pro» en modo pairing por BLE en 14 s…"
 ```
 
 Key details:
 
+- **No ghost resurrection**: the link key is removed before `pnputil`. Windows' Bluetooth service can no longer rebuild
+  the node behind our back (which is why removing only the PnP node made the device reappear while Settings stayed open).
 - If cleanup finds nodes but the process is **not elevated**, pnputil is never invoked; the card turns red and explains
-  how to elevate. Nothing is deleted without admin rights.
-- If the profile is `auto` and Classic reports that Windows still has a stale pairing, BLE is tried next.
-- Only exact MAC matches on `BTHENUM`/`BTHLE`/`BTHLEDevice` nodes are ever touched — other devices, USB nodes and
-  unrelated PnP entries are ignored (the filter is re-validated in Python as defence in depth).
+  how to elevate. Native unpairing itself does not require admin rights.
+- For `auto`, Classic and BLE run together in the first search window. If a match was found but pairing failed, the
+  other radio gets its own live-search window.
+- Only exact MAC matches on `BTHENUM`/`BTHLE`/`BTHLEDevice` nodes (or explicitly supplied instance IDs that pass the
+  same prefix + MAC guard) are ever touched — other devices, USB nodes and unrelated PnP entries are ignored.
 - The **Reconectar todos** button runs the same flow sequentially, one controller at a time, through the same
   process-wide operation lock, so two pairings never fight over the Bluetooth radio.
 
@@ -171,9 +198,9 @@ Key details:
 ```mermaid
 flowchart LR
     UI["PyQt6 UI<br/>MainWindow · ControllerCard · RegisterDialog"] -->|"QThread + asyncio bridge<br/>signals: progress · succeeded · failed"| M["BluetoothManager"]
-    M -->|"thread + hidden PowerShell"| P["pnp_cleaner<br/>Get-PnpDevice · pnputil"]
-    M -->|"WinRT Classic HID"| C["winsdk<br/>BluetoothDevice"]
-    M -->|"BLE advertising + WinRT pairing"| B["bleak + winsdk<br/>BluetoothLEDevice"]
+    M -->|"asyncio.to_thread + hidden PowerShell"| P["pnp_cleaner<br/>WinRT unpair_async · Get-PnpDevice · pnputil"]
+    M -->|"DeviceWatcher: unpaired + paired selectors"| C["winsdk<br/>DeviceInformation.pairing"]
+    M -->|"BleakScanner + WinRT BLE"| B["bleak + winsdk<br/>live MAC → BluetoothLEDevice"]
     M --> S["ControllerStore<br/>atomic JSON"]
     UI --> S
     S --> J[("config/controllers.json<br/>git-ignored")]
@@ -203,8 +230,8 @@ super-connect/
 │   │   ├── models.py              # DeviceType, ConnectionProtocol, ConnectionState, ControllerProfile…
 │   │   ├── storage.py             # atomic ControllerStore + corrupt-file quarantine
 │   │   ├── device_profiles.py     # VID/PID parsing, classification rules, UI metadata
-│   │   ├── pnp_cleaner.py         # PowerShell + pnputil node discovery/removal
-│   │   ├── bluetooth_manager.py   # listing, Classic/BLE scanning, pairing, reconnect orchestration
+│   │   ├── pnp_cleaner.py         # native WinRT unpair_async first, then PowerShell + pnputil node removal
+│   │   ├── bluetooth_manager.py   # listing, live DeviceWatcher/BLE search (MAC or name), pairing, reconnect
 │   │   ├── elevation.py           # IsUserAnAdmin + ShellExecuteW("runas")
 │   │   └── paths.py               # dev / frozen / SUPER_CONNECT_HOME locations
 │   └── ui/
@@ -220,7 +247,7 @@ super-connect/
 │       └── styles/
 │           ├── dark_theme.qss     # complete dark gaming/Fluent theme
 │           └── chevron_down.png   # generated arrow for QComboBox
-├── tests/                         # 124 pytest tests (models, storage, classification, PnP, pairing)
+├── tests/                         # 141 pytest tests (models, storage, classification, PnP, live pairing)
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── super_connect.spec             # PyInstaller: --onefile --noconsole --uac-admin + assets
@@ -237,7 +264,8 @@ The Qt event loop never performs Bluetooth, PowerShell or filesystem work:
   signal; the UI updates the card on the main thread only.
 - `ScanWorker` streams `DiscoveredDevice` objects as they are found; `RegisterDialog` deduplicates by MAC and promotes
   dual-transport devices to hybrids in real time.
-- Blocking PowerShell/pnputil calls run through `asyncio.to_thread(...)` inside the worker loop; PowerShell itself is
+- Blocking PowerShell/pnputil calls run through `asyncio.to_thread(...)` inside the worker loop, after the native
+  `unpair_async()` stage completes; PowerShell itself is
   launched with `CREATE_NO_WINDOW`, `STARTF_USESHOWWINDOW`/`SW_HIDE` and `-EncodedCommand`, so no console flashes.
 - Closing the app or the registration dialog cancels running workers and waits for them; unhandled UI exceptions are
   shown in a styled dialog and written to `%TEMP%\superconnect-error.log`.
@@ -389,9 +417,15 @@ The suite covers:
 - atomic `ControllerStore` behaviours, duplicate rejection, corrupt-file quarantine and the five example profiles;
 - classification rules for Switch Pro, DualSense, DualShock 4, PS4 clones, hybrids, Xbox and generic devices;
 - `Get-PnpDevice` JSON parsing (service-node filtering, VID/PID hints, dual-transport promotion);
-- PnP node filtering, PowerShell encoding, `pnputil` return codes, non-admin refusal and dry runs;
-- Classic/BLE pairing stages with fake WinRT/Bleak objects (already paired, stale pairing, timeout, failure mapping,
-  scan fallback) and the full reconnect state machine (Classic success, Auto fallback, both-fail, clean-only).
+- PnP node filtering, optional instance-ID inputs, PowerShell encoding, `pnputil` return codes, non-admin refusal and
+  dry runs;
+- native WinRT unpair: Classic + BLE `unpair_async()` calls, silent handling of missing devices, already-paired checks,
+  exceptions, failed/already-unpaired statuses, and strict `unpair → pnputil` ordering;
+- live pairing search with fake `DeviceWatcher` (unpaired + paired selectors) and `BleakScanner` objects: MAC matches
+  with `:`/`-`/no separators, name matches (original name or alias) when the MAC rotates, parallel Classic + BLE
+  search, BLE open retries/timeouts, defensive re-unpair, and pairing-result failure mapping;
+- the full reconnect state machine (Classic success, Auto fallback to the other radio, both-fail, not-found with no
+  retry, clean-only) including clear found-by-name/MAC and paired-by-Classic/BLE messages.
 
 The UI flows (single reconnect, clean-only, sequential batch, registration from paired devices, live scan merging and
 saving) were additionally exercised with a scripted offscreen Qt smoke run.
@@ -415,10 +449,18 @@ connection error, and choosing **Add device** again does not help because Window
 Even removing the device in Settings sometimes leaves non-present (“ghost”) PnP nodes behind, which can make the next
 pairing reuse the broken state.
 
-Super Connect targets that stale middle layer: `pnputil /remove-device` removes the `BTHENUM`/`BTHLE` device instances
-for the exact controller address, which tears down the cached association and forces Windows to perform a clean
-pairing when `DeviceInformation.pairing.pair_async()` is called. A fresh link key is negotiated and the controller
-connects again.
+Super Connect targets those two layers in the correct order:
+
+1. **Native WinRT `unpair_async()`** asks the Bluetooth service itself to forget the association and drop the link key.
+   Removing only PnP nodes with `pnputil` is not enough on current Windows builds: the service still holds the pairing
+   in memory and recreates the device node almost immediately (the “ghost device that comes back to life” while
+   *Settings → Bluetooth* stays open).
+2. **`pnputil /remove-device`** then removes whatever residual `BTHENUM`/`BTHLE` nodes the service left behind.
+3. **Live search + pairing** finds the controller through a fresh Classic `DeviceWatcher` (unpaired inquiry selector and
+   paired cache selector) and an active `BleakScanner`, matching the saved MAC **or** the device name. Many hybrid
+   controllers rotate or mask their address in pairing mode; the live `DeviceInformation` therefore carries the real
+   address Windows is currently seeing, and `pairing.pair_async()` is called on that object instead of a stale cached
+   address. A fresh link key is negotiated and the controller connects again.
 
 Caveats, honestly stated:
 
@@ -427,17 +469,19 @@ Caveats, honestly stated:
   or (for BLE devices with broken bonds) remove it from both the PC and the controller's own pairing list.
 - Only one host can normally hold the active connection. Make sure the controller is disconnected from the console (or
   that the console is off) before pairing it with the PC.
-- Classic inquiry and BLE scanning can take several seconds; controllers only respond while in pairing mode.
-- The cleanup relies on administrator rights because `pnputil /remove-device` requires an elevated token.
+- The live search waits up to 14 seconds and controllers only answer while in pairing mode. If the controller's
+  broadcast name was changed or is completely empty, MAC matching still applies when the stored MAC is current.
+- The PnP cleanup relies on administrator rights because `pnputil /remove-device` requires an elevated token; the native
+  unpair happens first and is harmless when nothing is paired.
 
 ## Troubleshooting
 
 | Symptom | What to check |
 |---|---|
 | Amber **ELEVACIÓN REQUERIDA** and reconnect fails mentioning *administrador* | Click the pill to relaunch elevated, or launch the shortcut / exe and accept UAC. |
-| “No se encontró el mando por Bluetooth Classic” | Is the controller in pairing mode and close to the PC? Try the category's `Auto` protocol or **Solo limpiar caché** first. |
-| “Windows aún conserva el emparejamiento… pero no está conectado” | Use **Solo limpiar caché**, then **RECONECTAR** again; if it persists, remove the device once in Windows Settings. |
-| “No se detectó publicidad BLE del mando” | Hold the controller's pairing buttons until the LED flashes quickly; move it closer; make sure it is not connected to another host. |
+| “No se detectó «…» en modo pairing por Classic HID / BLE en 14 s” | Hold the controller's Sync/pairing buttons until the LED flashes quickly, keep it close, and make sure it is not connected to a console or another PC. If its broadcast name differs from the saved name and its MAC rotates, delete and re-register it while in pairing mode. |
+| “Se detectó el mando por … vía BLE, pero Windows no pudo abrirlo” | The controller stopped advertising between the scan and pairing. Keep it in pairing mode and press **RECONECTAR** again. |
+| The controller is visible in Windows Settings but reconnect says it was not found | Make sure it is in pairing mode (Windows Settings may show cached devices that are not currently pairable). The live search matches by MAC or by the saved original name/alias for up to 14 s. |
 | Scan shows watches/headphones as **Genérico** | The scanner lists every named Bluetooth device in range; only save the ones you want. Use the category selector to label unusual controllers. |
 | Config error on startup | A backup `config/controllers.corrupt-<timestamp>.json` is created automatically; inspect it and re-register if needed. |
 | Unexpected error dialog | Technical details are in `%TEMP%\superconnect-error.log`. |
@@ -466,10 +510,14 @@ mando aparece como emparejado pero no conecta y hay que borrarlo y volver a empa
 
 La app guarda cada mando una sola vez con su alias, MAC, categoría (Switch Pro, DualShock 4, DualSense, clon PS4,
 híbrido Temu/Xbox-Switch, Xbox o genérico) y protocolo explícito (`classic`, `ble` o `auto`). Al pulsar
-**⚡ RECONECTAR**, limpia los nodos PnP fantasma `BTHENUM`/`BTHLE` de esa MAC con PowerShell + `pnputil /remove-device`
-y solicita el re-emparejamiento automático mediante `winsdk` (Classic HID) y `bleak` (BLE), mostrando el estado en vivo
-sin bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por uno y el registro de actividad es
-colapsable.
+**⚡ RECONECTAR**, primero ejecuta un `unpair_async()` nativo de WinRT (Classic y/o BLE) para borrar la clave de enlace
+y evitar que el dispositivo fantasma «resucite»; después limpia los nodos PnP residuales `BTHENUM`/`BTHLE` con
+PowerShell + `pnputil /remove-device`. A continuación inicia una búsqueda en vivo de hasta 14 segundos con
+`DeviceWatcher` de Classic (selector de no emparejados + selector de emparejados) y `BleakScanner` en paralelo,
+coincidiendo por MAC (con o sin separadores) **o** por nombre (nombre original o alias) para mandos que rotan su MAC en
+modo pairing. En cuanto encuentra el dispositivo, empareja con `pair_async()` sobre su `DeviceInformation` real,
+mostrando estados claros (`Limpiando caché...` → `Buscando mando en pairing...` → `Emparejando...` → `Conectado`) sin
+bloquear la interfaz. **⚡ Reconectar todos** encola los mandos uno por uno y el registro de actividad es colapsable.
 
 - **Stack:** Python 3.12, PyQt6 con QSS oscuro personalizado, `winsdk`, `bleak`, Pillow y PyInstaller.
 - **Privacidad:** `config/controllers.json` está excluido en `.gitignore`; `config/controllers.example.json` solo contiene
@@ -478,4 +526,4 @@ colapsable.
   (`--onefile`, `--noconsole`, `--uac-admin`) y crea el acceso directo `Super Connect.lnk` en el Escritorio con
   `WorkingDirectory` en la raíz del proyecto, icono propio y permiso de administrador.
 - **Uso desde código:** `.\.venv\Scripts\python.exe -m src.main`.
-- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (124 pruebas).
+- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (141 pruebas).

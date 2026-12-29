@@ -118,31 +118,31 @@ class ControllerCard(QFrame):
         identity.addLayout(meta_row)
         top.addLayout(identity, 1)
 
-        right_col = QVBoxLayout()
-        right_col.setContentsMargins(0, 0, 0, 0)
-        right_col.setSpacing(6)
-        self._pill = StatusPill(self)
-        right_col.addWidget(self._pill, 0, Qt.AlignmentFlag.AlignRight)
         self._protocol_chip = QLabel(self)
         self._protocol_chip.setObjectName("protocolChip")
         self._protocol_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._protocol_chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        right_col.addWidget(self._protocol_chip, 0, Qt.AlignmentFlag.AlignRight)
-        top.addLayout(right_col, 0)
+        top.addWidget(self._protocol_chip, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(top)
 
         # ----------------------------------------------------------- steps
         root.addSpacing(13)
         self._steps = StepTrack(self)
         root.addWidget(self._steps)
-        root.addSpacing(7)
+        root.addSpacing(5)
 
-        # ---------------------------------------------------------- detail
+        # ------------------------------------------- live status + detail
+        detail_row = QHBoxLayout()
+        detail_row.setContentsMargins(0, 0, 0, 0)
+        detail_row.setSpacing(10)
         self._detail_label = ElidedLabel("", self)
         self._detail_label.setObjectName("cardDetail")
-        self._detail_label.setFixedHeight(18)
-        root.addWidget(self._detail_label)
-        root.addSpacing(11)
+        self._detail_label.setFixedHeight(24)
+        detail_row.addWidget(self._detail_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._pill = StatusPill(self)
+        detail_row.addWidget(self._pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(detail_row)
+        root.addSpacing(10)
 
         # --------------------------------------------------------- actions
         actions = QHBoxLayout()
@@ -254,7 +254,12 @@ class ControllerCard(QFrame):
             detail = status.message
             full_detail = f"{status.message}\n{status.detail}".strip()
             tone = "error"
-        elif state in {ConnectionState.CLEANING, ConnectionState.WAITING, ConnectionState.PAIRING}:
+        elif state in {
+            ConnectionState.CLEANING,
+            ConnectionState.WAITING,
+            ConnectionState.SEARCHING,
+            ConnectionState.PAIRING,
+        }:
             detail = status.detail or status.message
             full_detail = detail
             tone = "busy"
@@ -299,6 +304,10 @@ class ControllerCard(QFrame):
             text = "ESPERANDO PAIRING..."
             icon = make_icon("refresh", "#D6B8A9", 18)
             tooltip = "Esperando la señal de pairing del mando…"
+        elif state is ConnectionState.SEARCHING:
+            text = "BUSCANDO EN PAIRING..."
+            icon = make_icon("search", "#D6B8A9", 18)
+            tooltip = "Buscando el mando en vivo por Classic HID y BLE (MAC o nombre)…"
         elif state is ConnectionState.PAIRING:
             text = "EMPAREJANDO..."
             icon = make_icon("refresh", "#D6B8A9", 18)

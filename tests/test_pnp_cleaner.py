@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import subprocess
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from src.core import pnp_cleaner
 from src.core.pnp_cleaner import (
+    CacheCleanResult,
     CleanupResult,
     PnpCleanerError,
     PnpNode,
+    UnpairResult,
     _run_powershell_json,
     find_device_nodes,
     list_bluetooth_pnp_records,
@@ -233,3 +237,229 @@ def test_cleanup_result_properties() -> None:
 def test_creation_flags_request_no_console_window() -> None:
     if hasattr(subprocess, "CREATE_NO_WINDOW"):
         assert pnp_cleaner._creation_flags() == subprocess.CREATE_NO_WINDOW
+
+# --------------------------------------------------------------------------
+# Native WinRT unpair stage + combined cache cleanup
+# --------------------------------------------------------------------------
+
+
+class _FakeUnpairStatus:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeUnpairPairing:
+    def __init__(
+        self,
+        *,
+        is_paired: bool = True,
+        status: str = "UNPAIRED",
+        exc: BaseException | None = None,
+        log: list[str] | None = None,
+        transport: str = "",
+    ) -> None:
+        self.is_paired = is_paired
+        self.status = status
+        self.exc = exc
+        self.log = log if log is not None else []
+        self.transport = transport
+        self.unpair_calls = 0
+
+    async def unpair_async(self) -> Any:
+        self.unpair_calls += 1
+        self.log.append(f"unpair:{self.transport}")
+        if self.exc is not None:
+            raise self.exc
+        return SimpleNamespace(status=_FakeUnpairStatus(self.status))
+
+
+class _FakeUnpairDevice:
+    def __init__(self, pairing: _FakeUnpairPairing) -> None:
+        self.device_information = SimpleNamespace(pairing=pairing)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _fake_winrt_class(result_factory: Any, calls: list[int], label: str) -> Any:
+    class _FakeClass:
+        @classmethod
+        async def from_bluetooth_address_async(cls, mac_int: int) -> Any:
+            calls.append(mac_int)
+            result = result_factory(label)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+    return _FakeClass
+
+
+def test_unpair_device_calls_unpair_async_on_classic_and_ble(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    classic_pairing = _FakeUnpairPairing(log=log, transport="classic")
+    ble_pairing = _FakeUnpairPairing(log=log, transport="ble")
+    classic_device = _FakeUnpairDevice(classic_pairing)
+    ble_device = _FakeUnpairDevice(ble_pairing)
+    classic_calls: list[int] = []
+    ble_calls: list[int] = []
+    encoder = MAC.replace(":", "")
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothDevice",
+        _fake_winrt_class(lambda _label: classic_device, classic_calls, "classic"),
+    )
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothLEDevice",
+        _fake_winrt_class(lambda _label: ble_device, ble_calls, "ble"),
+    )
+
+    result = asyncio.run(pnp_cleaner.unpair_device(MAC, "DualSense", timeout=2.0))
+
+    assert result.unpaired == ["classic", "ble"]
+    assert result.did_unpair is True
+    assert result.errors == []
+    assert classic_pairing.unpair_calls == 1 and ble_pairing.unpair_calls == 1
+    assert classic_device.closed is True and ble_device.closed is True
+    assert classic_calls == [int(encoder, 16)] and ble_calls == [int(encoder, 16)]
+    assert log == ["unpair:classic", "unpair:ble"]
+    assert "Emparejamiento nativo eliminado en Windows (Classic HID y BLE) para DualSense." == result.summary_message("DualSense")
+
+
+def test_unpair_device_is_silent_when_not_paired_or_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    classic_pairing = _FakeUnpairPairing(is_paired=False, log=log, transport="classic")
+    classic_device = _FakeUnpairDevice(classic_pairing)
+    classic_calls: list[int] = []
+    ble_calls: list[int] = []
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothDevice",
+        _fake_winrt_class(lambda _label: classic_device, classic_calls, "classic"),
+    )
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothLEDevice",
+        _fake_winrt_class(lambda _label: None, ble_calls, "ble"),
+    )
+
+    result = asyncio.run(pnp_cleaner.unpair_device(MAC, "Mando", timeout=2.0))
+
+    assert result.unpaired == []
+    assert result.errors == []
+    assert result.did_unpair is False
+    assert classic_pairing.unpair_calls == 0
+    assert classic_device.closed is True
+    assert result.summary_message("Mando") == "Sin emparejamiento activo en Windows para Mando."
+
+
+def test_unpair_device_swallows_lookup_and_unpair_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    ble_pairing = _FakeUnpairPairing(exc=TimeoutError("unpair timeout"), log=log, transport="ble")
+    ble_device = _FakeUnpairDevice(ble_pairing)
+    classic_calls: list[int] = []
+    ble_calls: list[int] = []
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothDevice",
+        _fake_winrt_class(lambda _label: RuntimeError("classic boom"), classic_calls, "classic"),
+    )
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothLEDevice",
+        _fake_winrt_class(lambda _label: ble_device, ble_calls, "ble"),
+    )
+
+    result = asyncio.run(pnp_cleaner.unpair_device(MAC, "Híbrido", timeout=2.0))
+
+    assert result.unpaired == []
+    assert result.did_unpair is False
+    assert len(result.errors) == 2
+    assert any("RuntimeError" in item for item in result.errors)
+    assert any("TimeoutError" in item for item in result.errors)
+    assert ble_device.closed is True
+    assert "Sin emparejamiento activo" in result.summary_message("Híbrido")
+
+
+def test_unpair_device_handles_failed_and_already_unpaired_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    log: list[str] = []
+    failed_pairing = _FakeUnpairPairing(status="FAILED", log=log, transport="classic")
+    already_pairing = _FakeUnpairPairing(status="ALREADY_UNPAIRED", log=log, transport="ble")
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothDevice",
+        _fake_winrt_class(lambda _label: _FakeUnpairDevice(failed_pairing), [], "classic"),
+    )
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "_WinRtBluetoothLEDevice",
+        _fake_winrt_class(lambda _label: _FakeUnpairDevice(already_pairing), [], "ble"),
+    )
+
+    result = asyncio.run(pnp_cleaner.unpair_device(MAC, "Mando", timeout=2.0))
+
+    assert result.unpaired == []
+    assert any("DeviceUnpairingResultStatus=FAILED" in item for item in result.errors)
+    assert failed_pairing.unpair_calls == 1 and already_pairing.unpair_calls == 1
+    assert "Sin emparejamiento activo" in result.summary_message("Mando")
+
+
+def test_clean_bluetooth_cache_runs_unpair_before_pnputil(monkeypatch: pytest.MonkeyPatch) -> None:
+    order: list[str] = []
+    seen: dict[str, Any] = {}
+
+    async def fake_unpair(mac: str, name: str = "", *, timeout: float = 6.0) -> UnpairResult:
+        order.append("unpair")
+        seen["unpair"] = (mac, name, timeout)
+        return UnpairResult(mac=mac, unpaired=["classic"])
+
+    def fake_remove(mac: str, name: str = "", *, dry_run: bool = False, timeout: float = 30.0) -> CleanupResult:
+        order.append("remove")
+        seen["remove"] = (mac, name, dry_run, timeout)
+        return CleanupResult(mac=mac, display_name=name, elevated=True)
+
+    monkeypatch.setattr(pnp_cleaner, "unpair_device", fake_unpair)
+    monkeypatch.setattr(pnp_cleaner, "remove_device", fake_remove)
+
+    result = asyncio.run(
+        pnp_cleaner.clean_bluetooth_cache(MAC, "Switch Pro", timeout=17.0, unpair_timeout=3.0)
+    )
+
+    assert order == ["unpair", "remove"]
+    assert seen["unpair"] == (MAC, "Switch Pro", 3.0)
+    assert seen["remove"] == (MAC, "Switch Pro", False, 17.0)
+    assert isinstance(result, CacheCleanResult)
+    assert result.unpair.unpaired == ["classic"]
+    assert result.removed == [] and result.ok is True
+    assert result.summary_message() == (
+        "Emparejamiento nativo eliminado en Windows (Classic HID) para Switch Pro. "
+        "No se encontraron nodos PnP fantasma para Switch Pro."
+    )
+
+
+def test_remove_device_accepts_extra_instance_ids_with_mac_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    extra_valid = "BTHENUM\\DEV_AABBCCDDEE01\\RESIDUAL_NODE"
+    removed_ids: list[str] = []
+    monkeypatch.setattr(pnp_cleaner, "is_admin", lambda: True)
+    monkeypatch.setattr(pnp_cleaner, "find_device_nodes", lambda mac, *, timeout=30.0: [])
+    monkeypatch.setattr(
+        pnp_cleaner,
+        "remove_pnp_node",
+        lambda node_id, *, timeout=30.0: removed_ids.append(node_id) or (True, "ok"),
+    )
+
+    result = remove_device(
+        MAC,
+        "PS4",
+        instance_ids=[
+            extra_valid,
+            extra_valid,
+            "USB\\VID_054C&PID_09CC\\AABBCCDDEE01",
+            "BTHENUM\\DEV_CCDDEEFF0011\\OTRO",
+            "",
+        ],
+    )
+
+    assert [node.instance_id for node in result.removed] == [extra_valid]
+    assert removed_ids == [extra_valid]

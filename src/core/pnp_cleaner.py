@@ -1,15 +1,26 @@
-"""Ghost PnP node cleanup for Bluetooth controllers on Windows.
+"""Bluetooth cache cleanup for Windows: native WinRT unpair + ghost PnP nodes.
 
-Only ``BTHENUM``/``BTHLE``/``BTHLEDevice`` device instances whose instance ID
-contains the controller's 12-hex-digit address are touched. Everything is
-executed through hidden subprocesses (``CREATE_NO_WINDOW``); no shell is
-involved and no user-supplied text is interpolated into PowerShell.
+The cleanup is two-staged so Windows cannot resurrect a removed device:
+
+1. ``unpair_device()`` finds the device through ``BluetoothDevice`` (Classic)
+   and/or ``BluetoothLEDevice`` (BLE) by address and calls WinRT
+   ``pairing.unpair_async()``. This removes the link key from the Bluetooth
+   service cache while the process is elevated.
+2. ``remove_device()`` removes any residual ``BTHENUM``/``BTHLE``/
+   ``BTHLEDevice`` PnP node whose instance ID contains the controller's
+   12-hex-digit address using ``pnputil /remove-device``.
+
+Everything that launches a console tool uses hidden subprocesses
+(``CREATE_NO_WINDOW``); no shell is involved and no user-supplied text is
+interpolated into PowerShell.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
 import os
 import re
 import subprocess
@@ -19,13 +30,94 @@ from typing import Any, Sequence
 from src.core.elevation import is_admin
 from src.core.models import normalize_mac
 
+logger = logging.getLogger(__name__)
+
+try:  # pragma: no cover - WinRT is only available on Windows
+    from winsdk.windows.devices.bluetooth import (
+        BluetoothDevice as _WinRtBluetoothDevice,
+        BluetoothLEDevice as _WinRtBluetoothLEDevice,
+    )
+except Exception as exc:  # pragma: no cover - allows importing modules on non-Windows
+    _WinRtBluetoothDevice = None  # type: ignore[assignment]
+    _WinRtBluetoothLEDevice = None  # type: ignore[assignment]
+    _WINSDK_UNAVAILABLE_REASON: BaseException | None = exc
+else:
+    _WINSDK_UNAVAILABLE_REASON = None
+
 PNP_INSTANCE_PREFIXES: tuple[str, ...] = ("BTHENUM", "BTHLE", "BTHLEDEVICE")
 _REMOVE_SUCCESS_CODES = frozenset({0, 3010})
 _COMPACT_UPPER_RE = re.compile(r"^[0-9A-F]{12}$")
+_UNPAIR_CLASSIC = "classic"
+_UNPAIR_BLE = "ble"
+_UNPAIR_LABELS = {_UNPAIR_CLASSIC: "Classic HID", _UNPAIR_BLE: "BLE"}
+_UNPAIR_FAILED_STATUSES = frozenset({"FAILED", "ACCESS_DENIED", "OPERATION_ALREADY_IN_PROGRESS"})
 
 
 class PnpCleanerError(RuntimeError):
     """Raised when Windows PnP/PowerShell cannot be queried or executed."""
+
+
+@dataclass(slots=True)
+class UnpairResult:
+    """Outcome of the native WinRT ``unpair_async()`` stage."""
+
+    mac: str
+    unpaired: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def did_unpair(self) -> bool:
+        return bool(self.unpaired)
+
+    def summary_message(self, display_name: str = "") -> str:
+        target = (display_name or "").strip() or f"Mando {self.mac}"
+        if self.unpaired:
+            labels = " y ".join(_UNPAIR_LABELS.get(item, item) for item in self.unpaired)
+            return f"Emparejamiento nativo eliminado en Windows ({labels}) para {target}."
+        return f"Sin emparejamiento activo en Windows para {target}."
+
+
+@dataclass(slots=True)
+class CacheCleanResult:
+    """Combined result of native unpair + residual PnP node removal."""
+
+    mac: str
+    display_name: str
+    unpair: UnpairResult
+    cleanup: "CleanupResult"
+
+    @property
+    def nodes_found(self) -> list["PnpNode"]:
+        return self.cleanup.nodes_found
+
+    @property
+    def removed(self) -> list["PnpNode"]:
+        return self.cleanup.removed
+
+    @property
+    def failed(self) -> list[tuple["PnpNode", str]]:
+        return self.cleanup.failed
+
+    @property
+    def removed_count(self) -> int:
+        return self.cleanup.removed_count
+
+    @property
+    def requires_elevation(self) -> bool:
+        return self.cleanup.requires_elevation
+
+    @property
+    def failure_detail(self) -> str:
+        return self.cleanup.failure_detail
+
+    @property
+    def ok(self) -> bool:
+        return self.cleanup.ok
+
+    def summary_message(self) -> str:
+        unpair_text = self.unpair.summary_message(self.display_name)
+        nodes_text = self.cleanup.summary_message()
+        return f"{unpair_text} {nodes_text}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,15 +414,141 @@ def remove_pnp_node(instance_id: str, *, timeout: float = 30.0) -> tuple[bool, s
     return False, reason
 
 
-def remove_device(
+def _safe_close_winrt(device: Any) -> None:
+    close = getattr(device, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # pragma: no cover - best effort cleanup
+            pass
+
+
+async def _unpair_one_transport(
+    transport: str,
+    device_class: Any,
+    mac_int: int,
+    *,
+    timeout: float,
+) -> tuple[bool, str | None]:
+    """Return ``(unpaired_now, error)`` for one WinRT transport class.
+
+    Missing devices, absent pairing interfaces and already-unpaired devices are
+    all treated as a silent no-op; errors are captured for diagnostics only.
+    """
+
+    if device_class is None:
+        return False, None
+    device: Any = None
+    try:
+        device = await asyncio.wait_for(
+            device_class.from_bluetooth_address_async(mac_int), timeout=timeout
+        )
+        if device is None:
+            return False, None
+        device_information = getattr(device, "device_information", None)
+        pairing = getattr(device_information, "pairing", None)
+        if pairing is None:
+            return False, None
+        try:
+            is_paired = bool(pairing.is_paired)
+        except Exception:
+            is_paired = False
+        if not is_paired:
+            return False, None
+        try:
+            unpair_result = await asyncio.wait_for(pairing.unpair_async(), timeout=timeout)
+        except Exception as exc:
+            return False, f"{transport}: {type(exc).__name__}: {exc}"
+        status = getattr(unpair_result, "status", None)
+        status_name = (getattr(status, "name", None) or str(status or "")).upper()
+        if status_name in _UNPAIR_FAILED_STATUSES:
+            return False, f"{transport}: DeviceUnpairingResultStatus={status_name}"
+        if status_name == "ALREADY_UNPAIRED":
+            return False, None
+        return True, None
+    except Exception as exc:
+        # A timeout or an already-vanished device is not an error for the user:
+        # the subsequent pnputil pass still removes any residual node.
+        logger.debug("unpair %s omitido para %s: %s", transport, type(exc).__name__, exc)
+        return False, f"{transport}: {type(exc).__name__}: {exc}"
+    finally:
+        _safe_close_winrt(device)
+
+
+async def unpair_device(
+    mac: str,
+    name: str = "",
+    *,
+    timeout: float = 6.0,
+) -> UnpairResult:
+    """Remove the Windows link key for ``mac`` with native WinRT unpairing.
+
+    Looks up the address through both ``BluetoothDevice`` (Classic HID) and
+    ``BluetoothLEDevice`` (BLE). If ``device_information.pairing.is_paired``
+    is true, ``unpair_async()`` is awaited so the Bluetooth service drops the
+    association before PnP cleanup. Every failure mode is handled silently so
+    the caller can always continue with the residual-node pass.
+    """
+
+    normalized = normalize_mac(mac)
+    mac_int = int(normalized.replace(":", ""), 16)
+    result = UnpairResult(mac=normalized)
+    transports = (
+        (_UNPAIR_CLASSIC, _WinRtBluetoothDevice),
+        (_UNPAIR_BLE, _WinRtBluetoothLEDevice),
+    )
+    for transport, device_class in transports:
+        unpaired_now, error = await _unpair_one_transport(
+            transport, device_class, mac_int, timeout=timeout
+        )
+        if unpaired_now:
+            result.unpaired.append(transport)
+        if error:
+            result.errors.append(error)
+            logger.debug("Desemparejamiento %s no completado para %s: %s", transport, normalized, error)
+    return result
+
+
+async def clean_bluetooth_cache(
     mac: str,
     name: str = "",
     *,
     dry_run: bool = False,
     timeout: float = 30.0,
-) -> CleanupResult:
-    """Locate ghost nodes for ``mac`` and remove each with pnputil.
+    unpair_timeout: float = 6.0,
+) -> CacheCleanResult:
+    """Run the full cleanup order: native ``unpair_async`` → ``pnputil``.
 
+    The PnP query happens *after* unpairing, so only nodes that Windows has not
+    already torn down are passed to ``pnputil /remove-device``.
+    """
+
+    normalized = normalize_mac(mac)
+    display_name = (name or "").strip() or f"Mando {normalized}"
+    unpair_result = await unpair_device(normalized, display_name, timeout=unpair_timeout)
+    cleanup = await asyncio.to_thread(
+        remove_device, normalized, display_name, dry_run=dry_run, timeout=timeout
+    )
+    return CacheCleanResult(
+        mac=normalized,
+        display_name=display_name,
+        unpair=unpair_result,
+        cleanup=cleanup,
+    )
+
+
+def remove_device(
+    mac: str,
+    name: str = "",
+    *,
+    instance_ids: Sequence[str] | None = None,
+    dry_run: bool = False,
+    timeout: float = 30.0,
+) -> CleanupResult:
+    """Locate residual ghost nodes for ``mac`` and remove each with pnputil.
+
+    Nodes are found by MAC (contained in the instance ID) and, optionally, by
+    explicit ``instance_ids`` that still pass the BTHENUM/BTHLE + MAC guard.
     When the process is not elevated, nodes are listed but removal is skipped
     and reported as failed with a clear elevation hint.
     """
@@ -339,6 +557,15 @@ def remove_device(
     display_name = (name or "").strip() or f"Mando {normalized}"
     elevated = is_admin()
     nodes = find_device_nodes(normalized, timeout=timeout)
+    known_ids = {node.instance_id for node in nodes}
+    for raw_instance_id in instance_ids or ():
+        instance_id = str(raw_instance_id or "").strip()
+        if not instance_id or instance_id in known_ids:
+            continue
+        if not node_matches_mac(instance_id, normalized):
+            continue
+        known_ids.add(instance_id)
+        nodes.append(PnpNode(instance_id=instance_id))
     result = CleanupResult(
         mac=normalized,
         display_name=display_name,

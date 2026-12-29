@@ -131,6 +131,7 @@ class ConnectionState(StrEnum):
     READY = "ready"
     CLEANING = "cleaning"
     WAITING = "waiting"
+    SEARCHING = "searching"
     PAIRING = "pairing"
     CONNECTED = "connected"
     ERROR = "error"
@@ -141,6 +142,7 @@ class ConnectionState(StrEnum):
             ConnectionState.READY: "Listo",
             ConnectionState.CLEANING: "Limpiando caché...",
             ConnectionState.WAITING: "Esperando pairing...",
+            ConnectionState.SEARCHING: "Buscando mando en pairing...",
             ConnectionState.PAIRING: "Emparejando...",
             ConnectionState.CONNECTED: "Conectado",
             ConnectionState.ERROR: "Error",
@@ -151,6 +153,7 @@ class ConnectionState(StrEnum):
         return self in {
             ConnectionState.CLEANING,
             ConnectionState.WAITING,
+            ConnectionState.SEARCHING,
             ConnectionState.PAIRING,
         }
 
