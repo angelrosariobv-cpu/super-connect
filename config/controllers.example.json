@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-01-01T12:00:00Z",
+  "_comment": "Ejemplos ficticios. Copia este archivo como config/controllers.json o registra tus mandos desde la app. Las MAC usan el prefijo local 02:00:00 para no coincidir con ningún dispositivo real.",
+  "controllers": [
+    {
+      "id": "11111111111111111111111111111101",
+      "alias": "Switch Pro Sala",
+      "mac": "02:00:00:00:00:01",
+      "device_type": "switch_pro",
+      "protocol": "classic",
+      "original_name": "Pro Controller",
+      "vendor_id": "057E",
+      "product_id": "2009",
+      "notes": "Ejemplo: Nintendo Switch Pro Controller por Bluetooth Classic HID.",
+      "created_at": "2026-01-01T10:00:00Z",
+      "last_connected_at": null
+    },
+    {
+      "id": "11111111111111111111111111111102",
+      "alias": "PS4 Azul de mi primo",
+      "mac": "02:00:00:00:00:02",
+      "device_type": "dualshock4",
+      "protocol": "classic",
+      "original_name": "Wireless Controller",
+      "vendor_id": "054C",
+      "product_id": "09CC",
+      "notes": "Ejemplo: DualShock 4 original (VID 054C).",
+      "created_at": "2026-01-01T10:05:00Z",
+      "last_connected_at": null
+    },
+    {
+      "id": "11111111111111111111111111111103",
+      "alias": "DualSense Living",
+      "mac": "02:00:00:00:00:03",
+      "device_type": "dualsense",
+      "protocol": "classic",
+      "original_name": "DualSense Wireless Controller",
+      "vendor_id": "054C",
+      "product_id": "0CE6",
+      "notes": "Ejemplo: Sony DualSense (PS5) por Bluetooth Classic HID.",
+      "created_at": "2026-01-01T10:10:00Z",
+      "last_connected_at": null
+    },
+    {
+      "id": "11111111111111111111111111111104",
+      "alias": "Clon PS4 Negro",
+      "mac": "02:00:00:00:00:04",
+      "device_type": "ps4_clone",
+      "protocol": "classic",
+      "original_name": "Wireless Controller",
+      "vendor_id": "1A2B",
+      "product_id": "3C4D",
+      "notes": "Ejemplo: clon genérico de PS4 con VID/PID de terceros (ficticios).",
+      "created_at": "2026-01-01T10:15:00Z",
+      "last_connected_at": null
+    },
+    {
+      "id": "11111111111111111111111111111105",
+      "alias": "Temu Pro",
+      "mac": "02:00:00:00:00:05",
+      "device_type": "hybrid",
+      "protocol": "auto",
+      "original_name": "Gamepad Pro",
+      "vendor_id": "2E5A",
+      "product_id": "0001",
+      "notes": "Ejemplo: mando híbrido Classic + BLE; prueba Classic y recurre a BLE.",
+      "created_at": "2026-01-01T10:20:00Z",
+      "last_connected_at": null
+    }
+  ]
+}

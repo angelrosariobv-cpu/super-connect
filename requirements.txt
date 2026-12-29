@@ -1,0 +1,6 @@
+# Super Connect runtime dependencies
+# Python 3.11 or 3.12 is required: winsdk 1.0.0b10 publishes wheels up to cp312.
+PyQt6==6.12.2
+winsdk==1.0.0b10; python_version < "3.13"
+bleak==3.1.0
+Pillow==13.0.0
