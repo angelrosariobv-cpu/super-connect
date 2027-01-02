@@ -173,6 +173,9 @@ _ERROR_INVALID_HANDLE = 6
 _ERROR_ACCESS_DENIED = 5
 _ERROR_DEVICE_NOT_CONNECTED = 1167
 _ERROR_NOT_FOUND = 1168
+_DEFAULT_DISCONNECT_ATTEMPTS = 3
+_DEFAULT_DISCONNECT_VERIFY_CHECKS = 2
+_DEFAULT_DISCONNECT_CHECK_DELAY = 0.35
 
 
 class BLUETOOTH_FIND_RADIO_PARAMS(ctypes.Structure):
@@ -978,6 +981,9 @@ class BluetoothManager:
         pair_retry_delay: float = 0.35,
         inquiry_fallback_delay: float = _DEFAULT_INQUIRY_FALLBACK_DELAY,
         inquiry_timeout_multiplier: int = _DEFAULT_INQUIRY_TIMEOUT_MULTIPLIER,
+        disconnect_attempts: int = _DEFAULT_DISCONNECT_ATTEMPTS,
+        disconnect_verify_checks: int = _DEFAULT_DISCONNECT_VERIFY_CHECKS,
+        disconnect_check_delay: float = _DEFAULT_DISCONNECT_CHECK_DELAY,
     ) -> None:
         self._lookup_timeout = max(0.1, float(lookup_timeout))
         self._classic_timeout = max(0.1, float(classic_timeout))
@@ -987,6 +993,9 @@ class BluetoothManager:
         self._pair_retry_delay = max(0.0, float(pair_retry_delay))
         self._inquiry_fallback_delay = max(0.0, float(inquiry_fallback_delay))
         self._inquiry_timeout_multiplier = max(1, min(48, int(inquiry_timeout_multiplier)))
+        self._disconnect_attempts = max(1, min(10, int(disconnect_attempts)))
+        self._disconnect_verify_checks = max(1, min(10, int(disconnect_verify_checks)))
+        self._disconnect_check_delay = max(0.0, float(disconnect_check_delay))
         self._op_lock = threading.Lock()
 
     # ------------------------------------------------------------------ listing
@@ -1215,7 +1224,13 @@ class BluetoothManager:
         profile: ControllerProfile,
         on_progress: ProgressCallback | None = None,
     ) -> DisconnectOutcome:
-        """Disconnect the controller's active ACL link without unpairing it."""
+        """Disconnect the controller's active ACL link without unpairing it.
+
+        Sends ``IOCTL_BTH_DISCONNECT_DEVICE`` and then verifies with WinRT that
+        the link is really down. DualSense controllers can briefly auto-reconnect;
+        in that case the IOCTL is retried (up to ``disconnect_attempts``) so the
+        card never reports "Apagado" while the controller is still connected.
+        """
 
         alias = profile.alias
         _notify(
@@ -1224,19 +1239,67 @@ class BluetoothManager:
             "Desconectando...",
             f"Cortando el enlace Bluetooth de «{alias}» (el emparejamiento se conserva)…",
         )
-        try:
-            with self._op_lock:
-                ok, message = await asyncio.to_thread(disconnect_controller, profile.mac)
-        except Exception as exc:
-            message = f"No se pudo desconectar «{alias}»."
-            detail = f"{type(exc).__name__}: {exc}"
-            _notify(on_progress, ConnectionState.ERROR, message, detail)
-            return DisconnectOutcome(False, ConnectionState.ERROR, message, detail)
-        if ok:
-            logger.info("Mando %s apagado/desconectado: %s", alias, message)
+        message = ""
+        ok = False
+        still_connected = False
+        attempts_used = 0
+        for attempt in range(1, self._disconnect_attempts + 1):
+            attempts_used = attempt
+            try:
+                with self._op_lock:
+                    ok, message = await asyncio.to_thread(disconnect_controller, profile.mac)
+            except Exception as exc:
+                message = f"No se pudo desconectar «{alias}»."
+                detail = f"{type(exc).__name__}: {exc}"
+                _notify(on_progress, ConnectionState.ERROR, message, detail)
+                return DisconnectOutcome(False, ConnectionState.ERROR, message, detail)
+            if not ok:
+                break
+            still_connected = False
+            for _check in range(self._disconnect_verify_checks):
+                if self._disconnect_check_delay > 0:
+                    await asyncio.sleep(self._disconnect_check_delay)
+                if await self._bluetooth_connection_active(profile.mac):
+                    still_connected = True
+                    break
+            if not still_connected:
+                break
+            if attempt < self._disconnect_attempts:
+                logger.warning(
+                    "«%s» sigue conectado tras el intento %d; reintentando IOCTL_BTH_DISCONNECT_DEVICE…",
+                    alias,
+                    attempt,
+                )
+                _notify(
+                    on_progress,
+                    ConnectionState.DISCONNECTING,
+                    "Desconectando...",
+                    (
+                        f"El enlace de «{alias}» sigue activo; reintentando desconexión "
+                        f"({attempt + 1}/{self._disconnect_attempts})…"
+                    ),
+                )
+
+        if ok and not still_connected:
+            logger.info("Mando %s apagado/desconectado (intentos=%d): %s", alias, attempts_used, message)
             detail = f"{message} Emparejamiento conservado."
+            if attempts_used > 1:
+                detail += f" (Enlace cortado tras {attempts_used} intentos)."
             _notify(on_progress, ConnectionState.OFF, "Apagado / Desconectado", detail)
             return DisconnectOutcome(True, ConnectionState.OFF, message, detail=detail)
+        if ok and still_connected:
+            failure_message = (
+                f"«{alias}» sigue conectado tras {attempts_used} intento(s) de desconexión."
+            )
+            detail = (
+                "IOCTL_BTH_DISCONNECT_DEVICE devolvió éxito, pero Windows sigue viendo el enlace "
+                "activo. El mando pudo reconectarse solo (habitual en DualSense si sigue encendido) "
+                "o Steam/DS4Windows lo está reabriendo. Cierra esos programas y reintenta, o "
+                "desactiva Bluetooth manualmente."
+            )
+            logger.warning("Power-off no confirmado para %s: %s", alias, detail)
+            _notify(on_progress, ConnectionState.ERROR, failure_message, detail)
+            return DisconnectOutcome(False, ConnectionState.ERROR, failure_message, detail)
         _notify(
             on_progress,
             ConnectionState.ERROR,
@@ -1244,6 +1307,28 @@ class BluetoothManager:
             f"IOCTL_BTH_DISCONNECT_DEVICE ({profile.mac}): {message}",
         )
         return DisconnectOutcome(False, ConnectionState.ERROR, message, detail=message)
+
+    async def _bluetooth_connection_active(self, mac: str) -> bool:
+        """Return True only when WinRT reports the Classic link as connected."""
+
+        if BluetoothDevice is None or BluetoothConnectionStatus is None:
+            return False
+        device: Any = None
+        try:
+            device = await asyncio.wait_for(
+                BluetoothDevice.from_bluetooth_address_async(mac_to_int(mac)),
+                timeout=min(self._lookup_timeout, 2.0),
+            )
+            if device is None:
+                return False
+            try:
+                return bool(device.connection_status == BluetoothConnectionStatus.CONNECTED)
+            except Exception:
+                return False
+        except Exception:
+            return False
+        finally:
+            _safe_close(device)
 
     async def _run_clean_only(
         self,

@@ -517,6 +517,9 @@ def make_manager(**overrides: Any) -> BluetoothManager:
         "pair_retry_delay": 0.0,
         "inquiry_fallback_delay": 6.0,
         "inquiry_timeout_multiplier": 4,
+        "disconnect_attempts": 3,
+        "disconnect_verify_checks": 1,
+        "disconnect_check_delay": 0.0,
     }
     settings.update(overrides)
     return BluetoothManager(**settings)
@@ -1604,7 +1607,11 @@ def test_manager_power_off_emits_states_and_runs_off_thread(
         return True, "Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente."
 
     monkeypatch.setattr(bluetooth_manager, "disconnect_controller", fake_disconnect)
+    async def fake_active(mac: str) -> bool:
+        return False
+
     manager = make_manager()
+    monkeypatch.setattr(manager, "_bluetooth_connection_active", fake_active)
     statuses: list[ConnectionStatus] = []
     profile = make_profile(mac=MAC2)
 
@@ -1664,12 +1671,161 @@ def test_manager_power_off_callback_exception_does_not_abort(
     monkeypatch.setattr(
         bluetooth_manager, "disconnect_controller", lambda mac: (True, "Enlace Bluetooth cortado.")
     )
+    manager = make_manager()
+
+    async def fake_active(mac: str) -> bool:
+        return False
+
+    monkeypatch.setattr(manager, "_bluetooth_connection_active", fake_active)
 
     def exploding_callback(status: ConnectionStatus) -> None:
         raise RuntimeError("UI callback failure")
 
-    outcome = asyncio.run(make_manager().power_off(make_profile(), exploding_callback))
+    outcome = asyncio.run(manager.power_off(make_profile(), exploding_callback))
     assert outcome.success is True and outcome.state is ConnectionState.OFF
+
+
+@pytest.mark.parametrize(
+    ("active_sequence", "expected_success", "expected_calls"),
+    [
+        ([True, False], True, 2),
+        ([True, True, False], True, 3),
+        ([True, True, True], False, 3),
+    ],
+)
+def test_manager_power_off_verifies_link_and_retries_for_dualsense_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    active_sequence: list[bool],
+    expected_success: bool,
+    expected_calls: int,
+) -> None:
+    calls: list[str] = []
+
+    def fake_disconnect(mac: str) -> tuple[bool, str]:
+        calls.append(mac)
+        return True, "Enlace Bluetooth cortado. El mando entrará en suspensión o se apagará automáticamente."
+
+    monkeypatch.setattr(bluetooth_manager, "disconnect_controller", fake_disconnect)
+    manager = make_manager(disconnect_attempts=3, disconnect_check_delay=0.0)
+    active_states = list(active_sequence)
+
+    async def fake_active(mac: str) -> bool:
+        return active_states.pop(0) if active_states else False
+
+    monkeypatch.setattr(manager, "_bluetooth_connection_active", fake_active)
+    statuses: list[ConnectionStatus] = []
+    outcome = asyncio.run(manager.power_off(make_profile(mac=MAC2), statuses.append))
+
+    assert len(calls) == expected_calls
+    assert outcome.success is expected_success
+    if expected_success:
+        assert outcome.state is ConnectionState.OFF
+        if expected_calls > 1:
+            assert f"tras {expected_calls} intentos" in outcome.detail
+        assert [s.state for s in statuses if s.state is ConnectionState.OFF] == [ConnectionState.OFF]
+    else:
+        assert outcome.state is ConnectionState.ERROR
+        assert "sigue conectado" in outcome.message
+        assert "Steam/DS4Windows" in outcome.detail
+        assert statuses[-1].state is ConnectionState.ERROR
+    # Each retry emits an informative Desconectando... progress update.
+    assert len([s for s in statuses if s.state is ConnectionState.DISCONNECTING]) == expected_calls
+
+
+def test_manager_power_off_detects_dualsense_reconnect_after_first_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        bluetooth_manager,
+        "disconnect_controller",
+        lambda mac: (calls.append(mac) or True, "Enlace Bluetooth cortado."),
+    )
+    manager = make_manager(disconnect_attempts=3, disconnect_verify_checks=2, disconnect_check_delay=0.0)
+    active_states = [False, True, False, False]
+
+    async def fake_active(mac: str) -> bool:
+        return active_states.pop(0) if active_states else False
+
+    monkeypatch.setattr(manager, "_bluetooth_connection_active", fake_active)
+    outcome = asyncio.run(manager.power_off(make_profile(mac=MAC2)))
+    assert outcome.success is True
+    assert len(calls) == 2
+    assert "tras 2 intentos" in outcome.detail
+
+
+def test_manager_power_off_does_not_retry_hard_ioctl_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        bluetooth_manager,
+        "disconnect_controller",
+        lambda mac: (calls.append(mac) or False, "Windows denegó el acceso al adaptador Bluetooth."),
+    )
+    manager = make_manager(disconnect_attempts=3, disconnect_check_delay=0.0)
+
+    async def fake_active(mac: str) -> bool:
+        raise AssertionError("verification must not run after a hard IOCTL failure")
+
+    monkeypatch.setattr(manager, "_bluetooth_connection_active", fake_active)
+    outcome = asyncio.run(manager.power_off(make_profile(mac=MAC2)))
+    assert outcome.success is False
+    assert outcome.state is ConnectionState.ERROR
+    assert len(calls) == 1
+
+
+def test_bluetooth_connection_active_reads_winrt_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = make_manager(lookup_timeout=0.2)
+
+    class FakeStatus:
+        CONNECTED = 1
+        DISCONNECTED = 0
+
+    class FakeDevice:
+        def __init__(self, status: int) -> None:
+            self.connection_status = status
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    devices: list[Any] = []
+
+    class FakeBluetoothDevice:
+        @classmethod
+        async def from_bluetooth_address_async(cls, mac_int: int) -> Any:
+            return devices.pop(0) if devices else None
+
+    monkeypatch.setattr(bluetooth_manager, "BluetoothDevice", FakeBluetoothDevice)
+    monkeypatch.setattr(bluetooth_manager, "BluetoothConnectionStatus", FakeStatus)
+
+    connected = FakeDevice(1)
+    disconnected = FakeDevice(0)
+    devices.extend([connected, disconnected])
+    assert asyncio.run(manager._bluetooth_connection_active(MAC2)) is True
+    assert connected.closed is True
+    assert asyncio.run(manager._bluetooth_connection_active(MAC2)) is False
+    assert disconnected.closed is True
+    # None (device not currently known to WinRT) is treated as not connected.
+    assert asyncio.run(manager._bluetooth_connection_active(MAC2)) is False
+
+    class ExplodingDevice:
+        @classmethod
+        async def from_bluetooth_address_async(cls, mac_int: int) -> Any:
+            raise RuntimeError("winrt hiccup")
+
+    monkeypatch.setattr(bluetooth_manager, "BluetoothDevice", ExplodingDevice)
+    assert asyncio.run(manager._bluetooth_connection_active(MAC2)) is False
+
+
+def test_default_disconnect_verification_settings() -> None:
+    manager = BluetoothManager()
+    assert manager._disconnect_attempts == 3
+    assert manager._disconnect_verify_checks == 2
+    assert manager._disconnect_check_delay == 0.35
 
 
 # --------------------------------------------------------------------------

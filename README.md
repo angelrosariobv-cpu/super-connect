@@ -292,7 +292,7 @@ super-connect/
 │       └── styles/
 │           ├── dark_theme.qss     # complete dark gaming/Fluent theme
 │           └── chevron_down.png   # generated arrow for QComboBox
-├── tests/                         # 178 pytest tests (models, storage, Win32/PnP, AEP live pairing, ACL power-off)
+├── tests/                         # 185 pytest tests (Win32/PnP, AEP live pairing, ACL power-off + verification)
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── super_connect.spec             # PyInstaller: --onefile --noconsole --uac-admin + assets
@@ -486,8 +486,9 @@ The suite covers:
   retry, clean-only) including clear found-by-name/MAC and paired-by-Classic/BLE messages;
 - Win32 ACL power-off: `IOCTL_BTH_DISCONNECT_DEVICE` (`0x41000C`) with the 8-byte `ullLong` MAC buffer, radio
   enumeration across multiple radios, handle/find-handle closing, `1167`/`1168` already-disconnected no-op, human
-  messages for invalid handle/access denied/unknown errors/no radio/loader failure, and off-thread manager execution
-  (`Desconectando...` → `Apagado / Desconectado`, pairing retained).
+  messages for invalid handle/access denied/unknown errors/no radio/loader failure, off-thread manager execution
+  (`Desconectando...` → `Apagado / Desconectado`, pairing retained), and post-IOCTL verification with two link-state
+  checks, DualSense-style reconnect retries, confirmed failure after exhausting attempts, and no retry on hard failures.
 
 The UI flows (single reconnect, clean-only, sequential reconnect batch, single/lote power-off, registration from paired
 devices, live scan merging and saving) were additionally exercised with a scripted offscreen Qt smoke run.
@@ -533,12 +534,17 @@ Super Connect targets those layers in the correct order:
    `finally`). The exact `result.status.name` is logged so failures such as `FAILED` or `ACCESS_DENIED` are visible
    instead of silent.
 
-5. **Clean power-off without unpairing** — **⏻ Apagar** opens each local radio with `BluetoothFindFirstRadio` and calls
+5. **Clean power-off without unpairing (verified, with retry for DualSense)** — **⏻ Apagar** opens each local radio
+   with `BluetoothFindFirstRadio` and calls
    `kernel32.DeviceIoControl(radio, IOCTL_BTH_DISCONNECT_DEVICE=0x41000C, &BLUETOOTH_ADDRESS.ullLong, 8, …)`, then
    closes the radio handles and the radio-find handle. Dropping the ACL link makes PS4, PS5 and Switch Pro pads enter
    suspend/power-off on their own, avoids the PS-button path intercepted by Steam/Big Picture, and keeps the stored
-   pairing/link key intact so **⚡ RECONECTAR** can wake them later. Already-disconnected controllers (`1167`/`1168`) are
-   treated as a successful no-op (`Apagado / Desconectado`).
+   pairing/link key intact so **⚡ RECONECTAR** can wake them later. Some DualSense units briefly auto-reconnect after the
+   first IOCTL; Super Connect therefore checks the real link state with WinRT `BluetoothDevice.connection_status`
+   (two checks, 0.35 s apart), retries up to 3 times if the link is still active, and only reports
+   `Apagado / Desconectado` after the link is confirmed down. If it stays up, the card shows a red error with guidance
+   (close Steam/DS4Windows or toggle Bluetooth) instead of a false success. Already-disconnected controllers
+   (`1167`/`1168`) are treated as a successful no-op.
 
 Caveats, honestly stated:
 
@@ -566,6 +572,7 @@ Caveats, honestly stated:
 | `BluetoothRemoveDevice (Win32) devolvió el código …` | `0` = removed, `1168` = already absent; any other Win32 error is logged and the app continues with `unpair_async` + `pnputil`. A code other than `0`/`1168` usually means access denied (run elevated) or a Bluetooth stack/driver error. |
 | **⏻ Apagar** shows `El mando ya estaba desconectado o fuera de alcance.` | The link was already down; the card is marked **Apagado / Desconectado** and the pairing is still saved. Press **⚡ RECONECTAR** when you want to wake the controller. |
 | **⏻ Apagar** shows invalid handle / access denied | Restart Bluetooth or the adapter and retry, or run Super Connect elevated if Windows denied access to the radio. |
+| `«DualSense…» sigue conectado tras N intento(s) de desconexión` | The IOCTL succeeded but Windows/WinRT still sees the link active (the controller reconnected itself, or Steam/DS4Windows/another tool reopened it). The app already retried 3× with two link-state checks. Close Steam/DS4Windows or toggle Bluetooth off/on and retry. |
 | Scan shows watches/headphones as **Genérico** | The scanner lists every named Bluetooth device in range; only save the ones you want. Use the category selector to label unusual controllers. |
 | Config error on startup | A backup `config/controllers.corrupt-<timestamp>.json` is created automatically; inspect it and re-register if needed. |
 | Unexpected error dialog | Technical details are in `%TEMP%\superconnect-error.log`. |
@@ -610,8 +617,12 @@ pairing...` → `Emparejando...` → `Conectado`) sin bloquear la interfaz. Al t
 tarjeta) o **⏻ Apagar todos** (en la cabecera) corta el enlace ACL activo mediante Win32
 `IOCTL_BTH_DISCONNECT_DEVICE` (`0x41000C`) con `BluetoothFindFirstRadio` + `DeviceIoControl`: el mando PS4/PS5/Switch
 Pro entra en suspensión o se apaga solo sin pasar por el botón PS (evitando que Steam lo intercepte) y **sin perder el
-emparejamiento**. La tarjeta pasa por `Desconectando...` → `Apagado / Desconectado`. **⚡ Reconectar todos** y
-**⏻ Apagar todos** procesan los mandos uno por uno y el registro de actividad es colapsable.
+emparejamiento**. La tarjeta pasa por `Desconectando...` → `Apagado / Desconectado`. En mandos PS5/DualSense que
+pueden reconectarse solos tras el primer corte, Super Connect verifica el estado real del enlace con WinRT
+(`BluetoothDevice.connection_status`, dos comprobaciones separadas 0,35 s), reintenta el IOCTL hasta 3 veces y solo
+muestra `Apagado / Desconectado` cuando el enlace está confirmado caído; si sigue activo, muestra un error claro con
+instrucciones en lugar de un falso éxito. **⚡ Reconectar todos** y **⏻ Apagar todos** procesan los mandos uno por uno y
+el registro de actividad es colapsable.
 
 - **Stack:** Python 3.12, PyQt6 con QSS oscuro personalizado, `winsdk`, `bleak`, Pillow y PyInstaller.
 - **Privacidad:** `config/controllers.json` está excluido en `.gitignore`; `config/controllers.example.json` solo contiene
@@ -620,4 +631,4 @@ emparejamiento**. La tarjeta pasa por `Desconectando...` → `Apagado / Desconec
   (`--onefile`, `--noconsole`, `--uac-admin`) y crea el acceso directo `Super Connect.lnk` en el Escritorio con
   `WorkingDirectory` en la raíz del proyecto, icono propio y permiso de administrador.
 - **Uso desde código:** `.\.venv\Scripts\python.exe -m src.main`.
-- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (178 pruebas).
+- **Pruebas:** `.\.venv\Scripts\python.exe -m pytest` (185 pruebas).
